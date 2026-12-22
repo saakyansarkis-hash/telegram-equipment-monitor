@@ -15,6 +15,9 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.errors import FloodWaitError, UserAlreadyParticipantError
+from telethon.tl.functions.contacts import SearchRequest
+from winter_monitor import (MonitorState, winter_tags, winter_priority, CATEGORIES, MENU,
+    DISCOVERY_QUERIES, SOURCE_NAME, USERNAME, LONG, URGENT, OFFER, FOREIGN_ONLY, day_key)
 
 
 # ============================================================
@@ -43,7 +46,7 @@ client = TelegramClient(StringSession(session), api_id, api_hash)
 
 # Автовступление в публичные Telegram-группы из нашей базы.
 # Включено по умолчанию. Чтобы отключить: AUTO_JOIN_PRIORITY_SOURCES=0
-AUTO_JOIN_PRIORITY_SOURCES = os.getenv("AUTO_JOIN_PRIORITY_SOURCES", "1").strip() not in {"0", "false", "False"}
+AUTO_JOIN_PRIORITY_SOURCES = os.getenv("AUTO_JOIN_PRIORITY_SOURCES", "0").strip() not in {"0", "false", "False"}
 # За один запуск не пытаемся вступить сразу во все недостающие группы,
 # чтобы не упираться в лимиты Telegram.
 AUTO_JOIN_MAX_PER_RUN = int(os.getenv("AUTO_JOIN_MAX_PER_RUN", "8"))
@@ -55,7 +58,13 @@ AUTO_JOIN_DELAY_SEC = float(os.getenv("AUTO_JOIN_DELAY_SEC", "4"))
 # ТАБЛИЦА ЛИДОВ + ЭКОНОМИКА HOWO
 # ============================================================
 
-LEADS_CSV_PATH = os.getenv("LEADS_CSV_PATH", "leads.csv").strip()
+DATA_DIR = Path(os.getenv("MONITOR_DATA_DIR") or ("/data" if Path("/data").is_dir() else "."))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+LEADS_CSV_PATH = os.getenv("LEADS_CSV_PATH", str(DATA_DIR / "leads.csv")).strip()
+monitor = MonitorState(DATA_DIR / "monitor.sqlite3")
+discovery_lock = asyncio.Lock()
+inflight_leads = set()
+
 
 DIESEL_RUB_PER_L = float(
     os.getenv("DIESEL_RUB_PER_L", "85")
@@ -1264,13 +1273,13 @@ def build_auto_reply(category):
     }:
         return (
             "Добрый день. Готовы рассмотреть ваш объект по асфальтированию, "
-            "благоустройству и земляным работам. Есть своя техника и бригада. "
+            "благоустройству и земляным работам. Есть своя техника. "
             "Пришлите адрес, ВОР/объёмы, сроки, условия по материалам и оплате — "
             "подготовим расчёт и КП."
         )
 
     return (
-        "Добрый день. Увидел вашу заявку. Есть своя техника и бригада. "
+        "Добрый день. Увидел вашу заявку. Есть своя техника. "
         "Подскажите адрес, объём, сроки и условия оплаты."
     )
 
@@ -1491,7 +1500,7 @@ def is_duplicate_lead(text, phone):
     cleanup_seen_leads()
     key = make_lead_key(text, phone)
 
-    if key in seen_leads:
+    if key in seen_leads or key in inflight_leads or monitor.seen(key):
         return True, key
 
     return False, key
@@ -1583,13 +1592,21 @@ def calculate_score(text, classification, location_found, priority_source=False)
 # ОТПРАВКА В БОТА
 # ============================================================
 
-def send_bot_part(message):
+def send_bot_part(message, menu=False):
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
 
     data = urllib.parse.urlencode({
         "chat_id": bot_chat_id,
         "text": message,
         "disable_web_page_preview": "true",
+        **({"reply_markup": json.dumps({"keyboard": [
+            [{"text": "/truck"}, {"text": "/excavator"}],
+            [{"text": "/mini"}, {"text": "/snow"}],
+            [{"text": "/urgent"}, {"text": "/long"}],
+            [{"text": "/potential"}, {"text": "/groups"}],
+            [{"text": "/discover"}, {"text": "/stats"}],
+            [{"text": "/settings"}, {"text": "/menu"}],
+        ], "resize_keyboard": True}, ensure_ascii=False)} if menu else {}),
     }).encode("utf-8")
 
     request = urllib.request.Request(url, data=data)
@@ -1763,6 +1780,92 @@ def get_bot_updates(offset=None):
         return []
 
 
+async def refresh_inventory():
+    rows = []
+    async for dialog in client.iter_dialogs():
+        if dialog.is_group or dialog.is_channel:
+            rows.append((dialog.id, dialog.name or "Без названия", getattr(dialog.entity, "username", None)))
+    monitor.inventory(rows)
+    return len(rows)
+
+
+async def discover_public_sources():
+    # Telegram's native public directory; no automatic joining or private-chat crawling.
+    async with discovery_lock:
+        now = time.time()
+        next_search = float(monitor.setting("discover_next", "0"))
+        if now < next_search:
+            return f"Следующий поиск через {max(1, int((next_search-now)/60))} мин. /groups — список кандидатов."
+        index = int(monitor.setting("discover_index", "0"))
+        query = DISCOVERY_QUERIES[index % len(DISCOVERY_QUERIES)]
+        monitor.set_setting("discover_next", now + 6*3600)
+        monitor.set_setting("discover_index", index + 1)
+        try:
+            result = await client(SearchRequest(q=query, limit=20))
+            found = 0
+            for chat in result.chats:
+                username = getattr(chat, "username", None)
+                title = getattr(chat, "title", "") or ""
+                if username and SOURCE_NAME.search(title):
+                    found += int(monitor.add_candidate(username, title, "Telegram public search"))
+            return f"🔍 Поиск: {query}\nНовых кандидатов: {found}.\n/groups — проверить и вступить вручную."
+        except FloodWaitError as error:
+            monitor.set_setting("discover_next", max(now + 6*3600, time.time() + int(error.seconds)))
+            return "Telegram ограничил поиск. Повтор только после разрешённого интервала."
+        except Exception as error:
+            print("DISCOVERY ERROR:", type(error).__name__, flush=True)
+            return "Поиск временно недоступен. Существующий мониторинг продолжается."
+
+
+async def source_maintenance_loop():
+    while True:
+        try:
+            await refresh_inventory()
+            report = await discover_public_sources()
+            if "Новых кандидатов:" in report:
+                await asyncio.to_thread(send_to_bot, report)
+            today = day_key()
+            if monitor.setting("daily_report") != today:
+                if await asyncio.to_thread(send_to_bot, monitor.stats_text()):
+                    monitor.set_setting("daily_report", today)
+        except FloodWaitError as error:
+            await asyncio.sleep(max(3600, int(error.seconds)))
+        except Exception as error:
+            print("MAINTENANCE ERROR:", type(error).__name__, flush=True)
+        await asyncio.sleep(3600)
+
+
+async def winter_command(text):
+    parts = text.split()
+    if not parts:
+        return False
+    command = parts[0].split("@")[0].lower()
+    if command in {"/start", "/menu", "/help"}:
+        await asyncio.to_thread(send_bot_part, MENU, True)
+    elif command == "/stats":
+        await asyncio.to_thread(send_to_bot, monitor.stats_text())
+    elif command == "/groups":
+        await asyncio.to_thread(send_to_bot, monitor.groups_text())
+    elif command == "/discover":
+        await asyncio.to_thread(send_to_bot, await discover_public_sources())
+    elif command == "/addgroup":
+        name = parts[1] if len(parts) == 2 else ""
+        name = name.removeprefix("https://t.me/").removeprefix("@").strip("/")
+        if not USERNAME.fullmatch(name):
+            response = "Формат: /addgroup @username публичной группы."
+        else:
+            added = monitor.add_candidate(name, name, "owner")
+            response = ("Кандидат добавлен: " if added else "Уже доступен или в базе: ") + "https://t.me/" + name
+        await asyncio.to_thread(send_to_bot, response)
+    elif command == "/settings":
+        await asyncio.to_thread(send_to_bot, "FILTER v12 — WINTER PRO\nТочные заявки: 7–10, потенциальные: 5–6.\nМосква и МО; неизвестные адреса не отсекаются.\nПоиск публичных источников не чаще 1 раза за 6 часов.\nПодключение групп вручную.\nДубли: 24 часа.")
+    elif command.lstrip("/") in {*CATEGORIES, "urgent", "long", "potential"}:
+        await asyncio.to_thread(send_to_bot, monitor.leads_text(command.lstrip("/")))
+    else:
+        return False
+    return True
+
+
 async def crm_bot_loop():
     offset = None
 
@@ -1782,6 +1885,8 @@ async def crm_bot_loop():
             if str(chat.get("id")) != str(bot_chat_id):
                 continue
 
+            if await winter_command(text):
+                continue
             if not text.startswith("/status "):
                 continue
 
@@ -1827,7 +1932,11 @@ async def crm_bot_loop():
 
 @client.on(events.NewMessage)
 async def handler(event):
+    lead_key = None
     try:
+        # Only incoming messages from groups/channels accessible to this account.
+        if event.out or not (event.is_group or event.is_channel):
+            return
         text = (event.raw_text or "").strip()
 
         if not text:
@@ -1855,6 +1964,13 @@ async def handler(event):
         )
 
         chat_username = getattr(chat, "username", None)
+        source_id = str(event.chat_id)
+        monitor.source(source_id, chat_name, chat_username)
+        monitor.count(source_id, "received")
+        tags = winter_tags(text_lower)
+        winter = winter_priority(text_lower)
+        if tags and winter is None:
+            return
 
         # ----------------------------------------------------
         # ИСТОЧНИК
@@ -1887,10 +2003,7 @@ async def handler(event):
         # ----------------------------------------------------
         # ЛОГ
         # ----------------------------------------------------
-        short_text = text.replace("\n", " ")[:500]
-
-        print("\n" + "=" * 70, flush=True)
-        print(f"RECEIVED | {chat_name} | {short_text}", flush=True)
+        print(f"RECEIVED | source={source_id} | message={event.id}", flush=True)
 
         # ----------------------------------------------------
         # РЕКЛАМА / ВАКАНСИЯ
@@ -1900,7 +2013,9 @@ async def handler(event):
             ad_exclude_words + exclude_words,
         )
 
-        if ad_found:
+        if ad_found and (not winter or OFFER.search(text_lower) or any(
+            x in ad_found for x in ["продам", "продаю", "вакансия", "ищу работу", "требуется машинист", "требуется водитель", "требуются рабочие", "требуется рабочий", "резюме"]
+        )):
             print(
                 "REJECT: реклама/вакансия:",
                 ad_found,
@@ -1918,7 +2033,7 @@ async def handler(event):
                 return
 
         # Жёстко отсекаем тендеры/субподряд/закупки.
-        if matches_any_regex(text_lower, blocked_procurement_patterns):
+        if matches_any_regex(text_lower, blocked_procurement_patterns) and not (winter and winter[2]):
             print("REJECT: тендер/субподряд/закупка", flush=True)
             return
 
@@ -1928,7 +2043,7 @@ async def handler(event):
             return
 
         # Отсекаем рекламу чужих услуг и предложение своей техники.
-        if matches_any_regex(text_lower, provider_ad_patterns):
+        if matches_any_regex(text_lower, provider_ad_patterns) and (not winter or OFFER.search(text_lower)):
             print("REJECT: реклама исполнителя/техники", flush=True)
             return
 
@@ -1942,6 +2057,19 @@ async def handler(event):
         # КЛАССИФИКАЦИЯ
         # ----------------------------------------------------
         classification = classify_lead(text_lower)
+        if winter:
+            for tag in tags:
+                if tag == "snow":
+                    classification["work_found"].append("уборка / вывоз снега")
+                else:
+                    classification["equipment_found"].append(CATEGORIES[tag])
+            classification["is_work_lead"] = bool(classification["work_found"] or classification["contract_found"])
+        elif is_only_unwanted_equipment(text_lower, classification) or (
+            FOREIGN_ONLY.search(text_lower) and not classification["equipment_found"] and not classification["work_found"]
+        ):
+            return
+        if not winter and any(x in classification["contract_found"] for x in ("требуется бригада", "ищем бригаду")) and not classification["work_found"]:
+            return
 
         equipment_found = classification["equipment_found"]
         work_found = classification["work_found"]
@@ -1989,7 +2117,7 @@ async def handler(event):
             flush=True,
         )
 
-        if not request_found and not contract_found:
+        if not request_found and not contract_found and not winter:
             print(
                 "REJECT: нет признака заявки",
                 flush=True,
@@ -2006,24 +2134,20 @@ async def handler(event):
             )
 
             if geo_status == "outside":
-                print(
-                    "REJECT: работы явно вне Москвы/МО",
-                    flush=True,
-                )
-                return
+                if not winter:
+                    return
+                geo_status = "unknown"
 
         else:
             lead_type = "🚜 ТЕХНИКА / МАТЕРИАЛ"
-            geo_status, location_found = analyze_geo_for_equipment(
+            geo_status, location_found = analyze_geo_for_work(
                 text_lower
             )
 
             if geo_status == "outside":
-                print(
-                    "REJECT: техника/материал вне нашей зоны",
-                    flush=True,
-                )
-                return
+                if not winter:
+                    return
+                geo_status = "unknown"
 
         print("Тип:", lead_type, flush=True)
         print(
@@ -2037,25 +2161,22 @@ async def handler(event):
         # КОНТАКТЫ / ДВА ПОТОКА
         # ----------------------------------------------------
         phone = find_phone(text)
-        tg_contact = extract_telegram_contact(text)
+        tg_contact = extract_telegram_contact(text) or ("@" + username if username else None)
         big_lead, big_reasons = detect_big_lead(text_lower)
 
         # Для качества оставляем заявки, где есть прямой контакт:
         # телефон или Telegram пользователя в тексте.
-        if not phone and not tg_contact:
-            print("REJECT: нет телефона или Telegram-контакта", flush=True)
-            return
+        # No explicit phone or username is required: original message/source is sufficient.
 
-        print("Телефон:", phone or "нет", flush=True)
-        print("Telegram-контакт:", tg_contact or "нет", flush=True)
+        print("Контакт указан:", bool(phone or tg_contact), flush=True)
         print("Крупный лид:", big_lead, big_reasons, flush=True)
 
         # ----------------------------------------------------
         # АНТИДУБЛЬ
         # ----------------------------------------------------
-        contact_key = phone or tg_contact or f"{chat_username or chat_name}:{event.id}"
+        contact_key = phone or tg_contact or ""
 
-        duplicate, lead_key = is_duplicate_lead(
+        duplicate, candidate_key = is_duplicate_lead(
             text,
             contact_key,
         )
@@ -2068,6 +2189,8 @@ async def handler(event):
             )
             return
 
+        lead_key = candidate_key
+        inflight_leads.add(lead_key)
         # ----------------------------------------------------
         # ОЦЕНКА
         # ----------------------------------------------------
@@ -2078,19 +2201,26 @@ async def handler(event):
             priority_source=priority_source,
         )
 
-        # В Telegram отправляем только сильные заявки 7/10 и выше.
-        if score < 7:
+        if winter:
+            score = winter_priority(text_lower, bool(location_found), bool(phone or tg_contact))[0]
+            if not location_found and not (phone or tg_contact):
+                score = min(score, 6)
+        if score < (5 if winter else 7):
             print(f"REJECT: низкий приоритет {score}/10", flush=True)
             return
 
-        if score >= 9:
+        if score < 7:
+            priority = "🟡 ПОТЕНЦИАЛЬНАЯ ЗАЯВКА"
+        elif score >= 9 and URGENT.search(text_lower):
             priority = "🔥🔥🔥 СРОЧНАЯ ЗАЯВКА"
+        elif LONG.search(text_lower):
+            priority = "📅 ДЛИТЕЛЬНАЯ РАБОТА"
         elif score >= 8:
             priority = "🔥🔥 ХОРОШАЯ ЗАЯВКА"
         else:
             priority = "🔥 ПОДХОДИТ"
 
-        category = categorize_lead(text_lower, classification)
+        category = CATEGORIES["snow"] if "snow" in tags else (CATEGORIES[tags[0]] if tags else categorize_lead(text_lower, classification))
 
         howo = calculate_howo_economy(text)
 
@@ -2133,6 +2263,9 @@ async def handler(event):
                 f"{chat_username}/"
                 f"{event.id}"
             )
+
+        elif str(event.chat_id).startswith("-100"):
+            message_link = f"https://t.me/c/{str(event.chat_id)[4:]}/{event.id}"
 
         # ----------------------------------------------------
         # СТРОКИ
@@ -2203,7 +2336,9 @@ async def handler(event):
             f"📐 Объём/площадь: {area_or_volume}\n"
             f"💰 Бюджет/ставка: {price_line}\n"
             f"📞 Телефон: {phone or 'нет'}\n"
-            f"💬 Telegram: {tg_contact or 'нет'}\n\n"
+            f"💬 Telegram: {tg_contact or 'ответить в исходном чате'}\n"
+            f"📢 Источник: {chat_name}\n"
+            f"📅 Срок: {'длительный' if LONG.search(text_lower) else ('срочно' if URGENT.search(text_lower) else 'уточнить')}\n\n"
             f"📝 Текст заявки:\n{text}\n\n"
             f"Причина: {priority_reason}"
         )
@@ -2223,10 +2358,12 @@ async def handler(event):
             flush=True,
         )
 
-        sent = send_to_bot(alert)
+        sent = await asyncio.to_thread(send_to_bot, alert)
 
         if sent:
             remember_lead(lead_key)
+            monitor.remember(lead_key, category, tags, score, message_link, source_id, text_lower)
+            monitor.count(source_id, "potential" if score < 7 else "sent")
 
             try:
                 append_lead_to_csv(
@@ -2273,11 +2410,10 @@ async def handler(event):
             )
 
     except Exception as error:
-        print(
-            "❌ ОШИБКА ОБРАБОТКИ:",
-            repr(error),
-            flush=True,
-        )
+        print("❌ ОШИБКА ОБРАБОТКИ:", type(error).__name__, flush=True)
+    finally:
+        if lead_key:
+            inflight_leads.discard(lead_key)
 
 
 # ============================================================
@@ -2287,7 +2423,7 @@ async def handler(event):
 async def main():
     print("\n" + "=" * 70, flush=True)
     print(
-        "🚀 МОНИТОР ЗАЯВОК ЗАПУСКАЕТСЯ — FILTER v11",
+        "🚀 МОНИТОР ЗАЯВОК ЗАПУСКАЕТСЯ — FILTER v12 WINTER PRO",
         flush=True,
     )
     print("=" * 70, flush=True)
@@ -2310,7 +2446,11 @@ async def main():
     # --------------------------------------------------------
     # АВТОВСТУПЛЕНИЕ В ПУБЛИЧНЫЕ ИСТОЧНИКИ ИЗ НАШЕЙ БАЗЫ
     # --------------------------------------------------------
-    join_report = await auto_join_priority_sources()
+    join_report = {"joined": [], "failed": [], "skipped": []}
+    # Existing public source list is a candidate registry; no automatic joins.
+    await refresh_inventory()
+    for name in sorted(PRIORITY_SOURCE_USERNAMES):
+        monitor.add_candidate(name, name, "existing base")
 
     # Даём Telegram немного времени обновить список диалогов после вступления.
     if join_report["joined"]:
@@ -2373,19 +2513,19 @@ async def main():
     # ТЕСТ
     # --------------------------------------------------------
     test_message = (
-        "✅ МОНИТОР ЗАЯВОК ЗАПУЩЕН — СТРОГИЙ ФИЛЬТР\n\n"
+        "✅ МОНИТОР ЗАЯВОК ЗАПУЩЕН — WINTER PRO\n\n"
         f"Всего видно групп/каналов: {group_count}\n"
         f"Из нашей собранной базы видно: {priority_visible}\n"
         f"Автовступление: добавлено {len(join_report['joined'])}, "
         f"ошибок {len(join_report['failed'])}, "
         f"отложено {len(join_report['skipped'])}\n\n"
-        "📌 Отправляются только заявки 7/10 и выше.\n"
-        "🚫 Тендеры, субподряды, реклама услуг, вакансии, новости и отчёты блокируются.\n"
+        "📌 Точные 7–10, потенциальные зимние 5–6.\n"
+        "🚫 Реклама, вакансии, новости и отчёты блокируются. Целевые зимние субподряды разрешены.\n"
         "🚫 Заявки на чужую технику блокируются.\n\n"
         "🚜 Наша техника: экскаватор-погрузчик, мини-погрузчик, HOWO/самосвал, каток.\n"
         "🏗 Наши работы: асфальтирование, благоустройство, основания, бордюры, земляные работы, вывоз/погрузка грунта.\n\n"
-        "📍 Техника/материал: локальная зона. Работы: Москва и Московская область.\n"
-        "📞 Для отправки нужен телефон или Telegram-контакт.\n"
+        "📍 Москва и Московская область. Ближайшие районы — приоритет.\n"
+        "📞 Контакт необязателен. Ссылка на оригинал, если доступна.\n"
         "🔁 Дубли: не чаще 1 раза за 24 часа."
     )
 
@@ -2416,6 +2556,7 @@ async def main():
         crm_bot_loop()
     )
 
+    asyncio.create_task(source_maintenance_loop())
     await client.run_until_disconnected()
 
 
