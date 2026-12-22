@@ -1605,6 +1605,28 @@ def calculate_score(text, classification, location_found, priority_source=False)
 # ОТПРАВКА В БОТА
 # ============================================================
 
+# All matching leads are pushed to the same owner chat. Menu buttons are views only.
+ALL_STREAM_MENU = (
+    "🚜 SAK STROY — единая лента заявок\n\n"
+    "✅ Все подходящие заявки приходят сюда автоматически, 24/7.\n"
+    "🚛 Самосвал • 🚜 Экскаватор-погрузчик • Мини-погрузчик • Каток\n"
+    "❄️ Уборка, погрузка и вывоз снега • Земляные и дорожные работы\n\n"
+    "📋 Все заявки — последние 15 за 7 дней.\n"
+    "📡 Группы — подключённые источники.\n"
+    "🔍 Найти группы — поиск новых источников.\n"
+    "📊 Статистика — результаты мониторинга.\n"
+    "Ничего выбирать для получения уведомлений не нужно."
+)
+MENU_ALIASES = {
+    "📋 Все заявки": "/all",
+    "📡 Группы": "/active",
+    "🔍 Найти группы": "/discover",
+    "📊 Статистика": "/stats",
+    "⚙️ Настройки": "/settings",
+    "🏠 Меню": "/menu",
+}
+
+
 def send_bot_part(message, menu=False):
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
 
@@ -1613,12 +1635,9 @@ def send_bot_part(message, menu=False):
         "text": message,
         "disable_web_page_preview": "true",
         **({"reply_markup": json.dumps({"keyboard": [
-            [{"text": "/truck"}, {"text": "/excavator"}],
-            [{"text": "/mini"}, {"text": "/snow"}],
-            [{"text": "/urgent"}, {"text": "/long"}],
-            [{"text": "/potential"}, {"text": "/groups"}],
-            [{"text": "/discover"}, {"text": "/stats"}],
-            [{"text": "/settings"}, {"text": "/menu"}],
+            [{"text": "📋 Все заявки"}],
+            [{"text": "📡 Группы"}, {"text": "🔍 Найти группы"}],
+            [{"text": "📊 Статистика"}, {"text": "⚙️ Настройки"}],
         ], "resize_keyboard": True}, ensure_ascii=False)} if menu else {}),
     }).encode("utf-8")
 
@@ -1850,12 +1869,13 @@ async def source_maintenance_loop():
 
 
 async def winter_command(text):
+    text = MENU_ALIASES.get(text.strip(), text)
     parts = text.split()
     if not parts:
         return False
     command = parts[0].split("@")[0].lower()
     if command in {"/start", "/menu", "/help"}:
-        await asyncio.to_thread(send_bot_part, MENU, True)
+        await asyncio.to_thread(send_bot_part, ALL_STREAM_MENU, True)
     elif command == "/stats":
         await asyncio.to_thread(send_to_bot, monitor.stats_text())
     elif command in {"/groups", "/active"}:
@@ -1875,7 +1895,7 @@ async def winter_command(text):
         await asyncio.to_thread(send_to_bot, response)
     elif command == "/settings":
         await asyncio.to_thread(send_to_bot, "FILTER v12 — WINTER PRO\nТочные заявки: 7–10, потенциальные: 5–6.\nМосква и МО; неизвестные адреса не отсекаются.\nПоиск публичных источников не чаще 1 раза за 2 часа.\nПодключение групп вручную.\nДубли: 24 часа.")
-    elif command.lstrip("/") in {*CATEGORIES, "urgent", "long", "potential"}:
+    elif command.lstrip("/") in {*CATEGORIES, "all", "urgent", "long", "potential"}:
         await asyncio.to_thread(send_to_bot, monitor.leads_text(command.lstrip("/")))
     else:
         return False
@@ -2351,6 +2371,8 @@ async def handler(event):
             f"{priority}\n"
             f"⭐ Приоритет: {score}/10\n\n"
             f"🚧 Вид работ: {category}\n"
+            + ("🚜 Категории: " + " / ".join(CATEGORIES[t] for t in tags if t in CATEGORIES) + "\n" if len(tags) > 1 else "")
+            +
             f"📍 Район: {geo_line}\n"
             f"📐 Объём/площадь: {area_or_volume}\n"
             f"💰 Бюджет/ставка: {price_line}\n"
@@ -2442,15 +2464,19 @@ async def handler(event):
 # Explicitly approved one-time batch of public sources checked on Telegram.
 # No messages to groups, no automatic retries, no joining private groups.
 APPROVED_JOIN_BATCH = (
-    "samosvalwork", "spec_mos", "vsempodryad", "spectekhnika_msk",
-    "spezmosscva", "special_machinery_rent", "spectehmsk", "sbor_postov",
+    "spectexnikaa", "spectehnikamsk", "rabota_dlya_samosvalov_promsru",
+    "nerudkamaterialmsk", "rentagzayavki", "samosvali_otvali_nerudnie",
+    "spectekhnika_oborudovanie", "samosvali_nerudnie_otvali",
 )
-APPROVED_JOIN_BATCH_KEY = "approved_join_20261223_a"
+APPROVED_JOIN_BATCH_KEY = "approved_join_20261223_b"
 
 
 async def join_approved_public_batch():
     report = {"joined": [], "already": [], "failed": [], "skipped": []}
     if monitor.setting(APPROVED_JOIN_BATCH_KEY):
+        return report
+    if float(monitor.setting("join_not_before", "0")) > time.time():
+        print("JOIN_STOP: Telegram cooldown still active", flush=True)
         return report
     # Persist before any side effects: a restart must not repeat this batch.
     monitor.set_setting(APPROVED_JOIN_BATCH_KEY, "started")
@@ -2483,6 +2509,7 @@ async def join_approved_public_batch():
         except UserAlreadyParticipantError:
             report["already"].append(name)
         except FloodWaitError as error:
+            monitor.set_setting("join_not_before", str(time.time() + error.seconds))
             report["failed"].append((name, f"FloodWait {error.seconds} sec"))
             report["skipped"].extend(APPROVED_JOIN_BATCH[i+1:])
             print(f"JOIN_STOP FloodWait {error.seconds}", flush=True)
@@ -2644,6 +2671,7 @@ async def main():
         f"Автовступление: добавлено {len(join_report['joined'])}, "
         f"ошибок {len(join_report['failed'])}, "
         f"отложено {len(join_report['skipped'])}\n\n"
+        "📬 Единая лента: все подходящие заявки приходят автоматически, без выбора техники.\n"
         "📌 Точные 7–10, потенциальные зимние 5–6.\n"
         "🚫 Реклама, вакансии, новости и отчёты блокируются. Целевые зимние субподряды разрешены.\n"
         "🚫 Заявки на чужую технику блокируются.\n\n"
@@ -2681,7 +2709,7 @@ async def main():
         crm_bot_loop()
     )
 
-    await asyncio.to_thread(send_bot_part, MENU, True)
+    await asyncio.to_thread(send_bot_part, ALL_STREAM_MENU, True)
     asyncio.create_task(source_maintenance_loop())
     await client.run_until_disconnected()
 
