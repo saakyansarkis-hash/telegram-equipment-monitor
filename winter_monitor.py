@@ -17,7 +17,7 @@ MENU = (
     "/truck — самосвалы\n/excavator — экскаватор-погрузчик\n"
     "/mini — мини-погрузчик\n/snow — уборка и вывоз снега\n"
     "/urgent — срочные\n/long — постоянная работа\n"
-    "/potential — потенциальные заказы\n/groups — источники и кандидаты\n"
+    "/potential — потенциальные заказы\n/groups — кандидаты (/groups 2 — следующая страница)\n/active — доступные источники\n"
     "/discover — поиск публичных групп (по расписанию)\n"
     "/addgroup @username — добавить ссылку на проверку\n"
     "/stats — статистика за сегодня\n"
@@ -29,6 +29,7 @@ CATEGORIES = {
     "excavator": "🚜 ЭКСКАВАТОР-ПОГРУЗЧИК",
     "mini": "🚜 МИНИ-ПОГРУЗЧИК",
     "snow": "❄️ УБОРКА / ВЫВОЗ СНЕГА",
+    "ambiguous": "❓ ПОГРУЗЧИК / ЭКСКАВАТОР — УТОЧНИТЬ ТИП",
 }
 PATTERNS = {
     "truck": r"\b(?:самосвал\w*|howo|хово|тонар\w*|самик\w*|тр[её]хосник\w*|четыр[её]хосник\w*)\b",
@@ -38,11 +39,15 @@ PATTERNS = {
 }
 DEMAND = re.compile(r"\b(?:нуж\w*|надо|треб\w*|ищ\w*|закаж\w*|возьм\w*|заказ\w*|кто\s+(?:может|сможет|свободен|свободны|готов|выедет|выйдет|заберет|уберет|на\s+смену)|есть\s+(?:работа|объем|объём|заказ)|на\s+(?:смену|объект|завтра|сегодня)|выход\s+(?:сегодня|завтра)|работа\s+для)\b", re.I)
 OFFER = re.compile(r"\b(?:продам|продаю|сдам|сдаю|сдаем|сдаём|оказываем|предлагаем|предлагаю|наш\s+автопарк|наша\s+техника|свободна\s+техника|свободны\s+самосвалы|свободен\s+(?:самосвал|погрузчик|экскаватор)|техника\s+свободна|ищу\s+работу|вакансия)\b", re.I)
-LONG = re.compile(r"\b(?:постоян\w*|долгосроч\w*|длительн\w*|на\s+(?:сезон|месяц\w*|год\w*|всю\s+зиму|недел\w*)|круглосуточно|ежедневно|24/7)\b", re.I)
+LONG = re.compile(r"\b(?:постоян\w*|долгосроч\w*|длительн\w*|на\s+(?:сезон|месяц\w*|год\w*|всю\s+зиму|недел\w*|постоянку)|круглосуточно|ежедневно|24/7)\b", re.I)
 URGENT = re.compile(r"\b(?:срочно|сегодня|сейчас|немедленно|на\s+завтра|завтра|ночью)\b", re.I)
 MANUAL = re.compile(r"\b(?:ручн\w*\s+уборк\w*|дворник\w*|лопат\w*|разнорабоч\w*)\b", re.I)
 FOREIGN_ONLY = re.compile(r"\b(?:автокран\w*|кран\w*|манипулятор\w*|автовышк\w*|бульдозер\w*|грейдер\w*|трал\w*|мини[\s-]*экскаватор\w*)\b", re.I)
 SNOW_CONTEXT = re.compile(r"\b(?:снег\w*|снежн\w*|снегопад\w*|таялк\w*)\b", re.I)
+OUTSIDE = re.compile(r"\b(?:санкт[\s-]*петербург\w*|спб|ленинградск\w*\s+област\w*|казан[ьи]|татарстан\w*|екатеринбург\w*|новосибирск\w*|краснодар\w*|соч[ии]|ростов[\s-]*на[\s-]*дону|воронеж\w*|самар\w*|омск\w*|перм[ьи]|челябинск\w*|нижн\w*\s+новгород\w*|тульск\w*\s+област\w*|калужск\w*\s+област\w*|тверск\w*\s+област\w*|рязанск\w*\s+област\w*|владимирск\w*\s+област\w*)\b", re.I)
+STALE = re.compile(r"\b(?:не\s*актуальн\w*|заявк\w*\s+закрыт\w*|уже\s+нашли|техник\w*\s+найден\w*|заказ\s+закрыт)\b", re.I)
+JOB = re.compile(r"\b(?:нуж\w*|треб\w*|ищ\w*)\s+(?:опытн\w*\s+)?(?:водител\w*|машинист\w*|оператор\w*|дворник\w*)\b", re.I)
+STRONG_OFFER = re.compile(r"\b(?:самосвал\w*|погрузчик\w*|экскаватор\w*)\s+(?:свобод\w*|в\s+наличии|предлагаем)\b|\b(?:аренда|услуги)\s+спецтехник\w*\s+от\s+\d+|\b(?:свободны|свободен|свободна)\s+(?:\d+\s+)?(?:самосвал\w*|погрузчик\w*|экскаватор\w*|jcb|bobcat)\b", re.I)
 SOURCE_NAME = re.compile(r"(?:спецтех|спец[\s-]*тех|самосвал|погрузчик|строй|строител|снег|грунт|жкх|подряд|перевоз|неруд|благоустрой|диспетчер)", re.I)
 USERNAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
 
@@ -52,13 +57,19 @@ def day_key():
 def winter_tags(text):
     text = (text or "").lower().replace("ё", "е")
     tags = [key for key, pattern in PATTERNS.items() if re.search(pattern, text, re.I | re.S)]
-    if not tags and re.search(r"\bпогрузчик\w*\b", text) and SNOW_CONTEXT.search(text):
-        tags = ["snow"]
+    if tags and SNOW_CONTEXT.search(text) and "snow" not in tags:
+        tags.append("snow")
+    if not tags and re.search(r"\b(?:погрузчик\w*|экскаватор\w*)\b", text) and DEMAND.search(text) and not re.search(r"\b(?:гусеничн\w*|фронтальн\w*|вилочн\w*|мини[\s-]*экскаватор\w*)\b", text):
+        tags = ["ambiguous"]
+    if tags == ["snow"] and re.search(r"\b(?:гусеничн\w*|фронтальн\w*|вилочн\w*)\s+(?:погрузчик\w*|экскаватор\w*)\b", text):
+        tags.append("ambiguous")
     return tags
 
 def winter_priority(text, local=False, contact=False):
     tags = winter_tags(text)
-    if not tags:
+    if not tags or STALE.search(text) or JOB.search(text):
+        return None
+    if STRONG_OFFER.search(text) and not re.search(r"\bкто\s+свобод", text, re.I):
         return None
     if OFFER.search(text) and not re.search(r"\bкто\s+(?:свободен|свободны)|\b(?:нужен|нужна|нужны|требуются|требуется)\b", text, re.I):
         return None
@@ -67,10 +78,12 @@ def winter_priority(text, local=False, contact=False):
     if FOREIGN_ONLY.search(text) and not any(x != "snow" for x in tags):
         return None
     demand = bool(DEMAND.search(text))
-    score = 5 + int(demand) * 2 + int(local) + int(bool(URGENT.search(text))) + int(bool(LONG.search(text)))
+    if not demand and not (URGENT.search(text) or LONG.search(text) or re.search(r"\b(?:смен\w*|рейс\w*|ставк\w*|объ[её]м\w*|подач\w*|объект\w*)\b", text, re.I)):
+        return None
+    score = 5 + int(demand) * 2 + int(local) + int(contact) + int(bool(URGENT.search(text))) + int(bool(LONG.search(text)))
     if "snow" in tags and len(tags) > 1:
         score += 1
-    if not demand:
+    if not demand or "ambiguous" in tags:
         score = min(score, 6)
     return min(score, 10), tags, demand
 
@@ -115,8 +128,9 @@ class MonitorState:
     def count(self, source, field):
         if field not in ("received", "sent", "potential"):
             raise ValueError("invalid counter")
-        self.db.execute("INSERT OR IGNORE INTO counters(day,source) VALUES(?,?)", (day_key(), str(source)))
-        self.db.execute(f"UPDATE counters SET {field}={field}+1 WHERE day=? AND source=?", (day_key(), str(source)))
+        day = day_key()
+        self.db.execute("INSERT OR IGNORE INTO counters(day,source) VALUES(?,?)", (day, str(source)))
+        self.db.execute(f"UPDATE counters SET {field}={field}+1 WHERE day=? AND source=?", (day, str(source)))
         self.db.commit()
 
     def add_candidate(self, username, title, origin):
@@ -129,10 +143,10 @@ class MonitorState:
         self.db.commit()
         return cur.rowcount > 0
 
-    def candidates(self, limit=20):
+    def candidates(self, limit=20, offset=0):
         return self.db.execute("""SELECT c.* FROM candidates c WHERE NOT EXISTS(
             SELECT 1 FROM sources s WHERE s.username=c.username AND s.visible=1)
-            ORDER BY c.added DESC LIMIT ?""", (limit,)).fetchall()
+            ORDER BY c.added DESC LIMIT ? OFFSET ?""", (limit, offset)).fetchall()
 
     def seen(self, key, ttl=86400):
         return self.db.execute("SELECT 1 FROM leads WHERE key=? AND stamp>?", (key, time.time()-ttl)).fetchone() is not None
@@ -151,8 +165,8 @@ class MonitorState:
         self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key,str(value)))
         self.db.commit()
 
-    def stats_text(self):
-        day = day_key()
+    def stats_text(self, day=None):
+        day = day or day_key()
         visible = self.db.execute("SELECT count(*) FROM sources WHERE visible=1").fetchone()[0]
         candidates = len(self.candidates(100000))
         totals = self.db.execute("SELECT coalesce(sum(received),0),coalesce(sum(sent),0),coalesce(sum(potential),0) FROM counters WHERE day=?", (day,)).fetchone()
@@ -164,13 +178,22 @@ class MonitorState:
         lines.extend(f"• {r[0]} — {r[1]+r[2]} заявок" for r in best)
         return "\n".join(lines)
 
-    def groups_text(self):
+    def groups_text(self, page=1):
         n = self.db.execute("SELECT count(*) FROM sources WHERE visible=1").fetchone()[0]
-        rows = self.candidates()
-        lines = [f"📡 Доступно источников: {n}", "Кандидаты для ручного вступления (до 20):"]
+        rows = self.candidates(20, (page-1)*20)
+        lines = [f"📡 Доступно источников: {n}", f"Кандидаты для ручного вступления, страница {page} (до 20):"]
         lines.extend(f"• {r['title']} — https://t.me/{r['username']}" for r in rows)
         if not rows:
             lines.append("Пока нет новых кандидатов. Используйте /discover или /addgroup @username.")
+        lines.append(f"/groups {page+1} — следующая страница; /active — подключённые.")
+        return "\n".join(lines)
+
+    def active_text(self, page=1):
+        n = self.db.execute("SELECT count(*) FROM sources WHERE visible=1").fetchone()[0]
+        rows = self.db.execute("SELECT title,username FROM sources WHERE visible=1 ORDER BY title LIMIT 30 OFFSET ?", ((page-1)*30,)).fetchall()
+        lines = [f"Доступные источники: {n} | страница {page}"]
+        lines.extend(f"• {r[0]} {'@' + r[1] if r[1] else '(без публичной ссылки)'}" for r in rows)
+        lines.append(f"/active {page+1} — следующая страница")
         return "\n".join(lines)
 
     def leads_text(self, category):
