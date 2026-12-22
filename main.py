@@ -2439,6 +2439,67 @@ async def handler(event):
 # ЗАПУСК
 # ============================================================
 
+# Explicitly approved one-time batch of public sources checked on Telegram.
+# No messages to groups, no automatic retries, no joining private groups.
+APPROVED_JOIN_BATCH = (
+    "samosvalwork", "spec_mos", "vsempodryad", "spectekhnika_msk",
+    "spezmosscva", "special_machinery_rent", "spectehmsk", "sbor_postov",
+)
+APPROVED_JOIN_BATCH_KEY = "approved_join_20261223_a"
+
+
+async def join_approved_public_batch():
+    report = {"joined": [], "already": [], "failed": [], "skipped": []}
+    if monitor.setting(APPROVED_JOIN_BATCH_KEY):
+        return report
+    # Persist before any side effects: a restart must not repeat this batch.
+    monitor.set_setting(APPROVED_JOIN_BATCH_KEY, "started")
+    visible = set()
+    async for dialog in client.iter_dialogs():
+        if dialog.is_group or dialog.is_channel:
+            username = getattr(dialog.entity, "username", None)
+            if username:
+                visible.add(username.lower())
+    for i, name in enumerate(APPROVED_JOIN_BATCH):
+        if name in visible:
+            report["already"].append(name)
+            continue
+        try:
+            entity = await client.get_entity(name)
+            title = getattr(entity, "title", "") or ""
+            if not getattr(entity, "username", None) or not (
+                getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False)
+            ) or not SOURCE_NAME.search(title):
+                report["skipped"].append(name)
+                print(f"JOIN_SKIPPED @{name}: not a matching public source", flush=True)
+                continue
+            if getattr(entity, "join_request", False):
+                report["skipped"].append(name)
+                print(f"JOIN_SKIPPED @{name}: admin approval required", flush=True)
+                continue
+            await client(JoinChannelRequest(entity), flood_sleep_threshold=0)
+            report["joined"].append(name)
+            print(f"JOIN_OK @{name}", flush=True)
+        except UserAlreadyParticipantError:
+            report["already"].append(name)
+        except FloodWaitError as error:
+            report["failed"].append((name, f"FloodWait {error.seconds} sec"))
+            report["skipped"].extend(APPROVED_JOIN_BATCH[i+1:])
+            print(f"JOIN_STOP FloodWait {error.seconds}", flush=True)
+            break
+        except Exception as error:
+            reason = type(error).__name__
+            report["failed"].append((name, reason))
+            print(f"JOIN_FAILED @{name}: {reason}", flush=True)
+            if reason in {"ChannelsTooMuchError", "UserRestrictedError", "PeerFloodError", "AuthKeyUnregisteredError", "SessionRevokedError"}:
+                report["skipped"].extend(APPROVED_JOIN_BATCH[i+1:])
+                break
+        await asyncio.sleep(4)
+    monitor.set_setting(APPROVED_JOIN_BATCH_KEY, "done")
+    print(f"JOIN_SUMMARY joined={len(report['joined'])} already={len(report['already'])} failed={len(report['failed'])} skipped={len(report['skipped'])}", flush=True)
+    return report
+
+
 async def main():
     print("\n" + "=" * 70, flush=True)
     print(
@@ -2465,11 +2526,13 @@ async def main():
     # --------------------------------------------------------
     # АВТОВСТУПЛЕНИЕ В ПУБЛИЧНЫЕ ИСТОЧНИКИ ИЗ НАШЕЙ БАЗЫ
     # --------------------------------------------------------
-    join_report = {"joined": [], "failed": [], "skipped": []}
-    # Existing public source list is a candidate registry; no automatic joins.
+    join_report = await join_approved_public_batch()
+    # Other sources stay candidates until separately approved.
     await refresh_inventory()
     for name in sorted(PRIORITY_SOURCE_USERNAMES):
         monitor.add_candidate(name, name, "existing base")
+    for name in APPROVED_JOIN_BATCH:
+        monitor.add_candidate(name, name, "checked public Telegram source")
     # Publicly listed candidate sources, not verified membership/permission.
     # https://search-t.me/channel/spectexnikaa
     # https://search-t.me/channel/spectehnikamsk
@@ -2479,7 +2542,6 @@ async def main():
     for name, title in {
         "spectexnikaa": "Мск и МО — заявки на спецтехнику",
         "spectehnikamsk": "Запросы и заказы спецтехники Москва и МО",
-        "samosval_mo_msk": "Самосвал МО МСК",
         "sbor_postov": "Посты групп: нерудные, аренда спецтехники",
         "priemgrunta": "Приём грунта, самосвалы, Москва и МО",
         "spectekhnika_oborudovanie": "Спецтехника и оборудование — РФ",
