@@ -62,6 +62,22 @@ DATA_DIR = Path(os.getenv("MONITOR_DATA_DIR") or ("/data" if Path("/data").is_di
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 LEADS_CSV_PATH = os.getenv("LEADS_CSV_PATH", str(DATA_DIR / "leads.csv")).strip()
 monitor = MonitorState(DATA_DIR / "monitor.sqlite3")
+# Owner-approved expansion. Do not retry rejected/approval-gated candidates or bypass API limits.
+SOURCE_TARGET = 200
+EXPAND_BATCH = 6
+EXPAND_INTERVAL = 3600
+MONITOR_ACCOUNT_ID = None
+monitor.db.execute("""CREATE TABLE IF NOT EXISTS source_review (
+    username TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL,
+    reason TEXT NOT NULL, stamp REAL NOT NULL
+)""")
+monitor.db.commit()
+monitor.db.execute("INSERT OR IGNORE INTO source_review VALUES(?,?,?,?,?)",
+    ("spezmosscva", "Спецтехника Москва", "approval", "Требуется одобрение администратора", time.time()))
+for name in ("spectekhnika_msk", "sbor_postov", "samosvali_otvali_nerudnie", "spectekhnika_oborudovanie", "samosvali_nerudnie_otvali"):
+    monitor.db.execute("INSERT OR IGNORE INTO source_review VALUES(?,?,?,?,?)",
+        (name, name, "excluded", "Не прошёл предыдущую проверку", time.time()))
+monitor.db.commit()
 # A broader rotation of public group-title searches, without auto-joining.
 DISCOVERY_QUERIES = DISCOVERY_QUERIES + (
     "самосвалы заявки", "самосвалы работа мск", "самосвал 20 кубов",
@@ -1615,6 +1631,7 @@ ALL_STREAM_MENU = (
     "📡 Группы — подключённые источники.\n"
     "🔍 Найти группы — поиск новых источников.\n"
     "📊 Статистика — результаты мониторинга.\n"
+    "🔐 Требуется проверка — группы с одобрением или капчей; проверяешь сам.\n"
     "Ничего выбирать для получения уведомлений не нужно."
 )
 MENU_ALIASES = {
@@ -1622,6 +1639,7 @@ MENU_ALIASES = {
     "📡 Группы": "/active",
     "🔍 Найти группы": "/discover",
     "📊 Статистика": "/stats",
+    "🔐 Требуется проверка": "/verify",
     "⚙️ Настройки": "/settings",
     "🏠 Меню": "/menu",
 }
@@ -1637,6 +1655,7 @@ def send_bot_part(message, menu=False):
         **({"reply_markup": json.dumps({"keyboard": [
             [{"text": "📋 Все заявки"}],
             [{"text": "📡 Группы"}, {"text": "🔍 Найти группы"}],
+            [{"text": "🔐 Требуется проверка"}],
             [{"text": "📊 Статистика"}, {"text": "⚙️ Настройки"}],
         ], "resize_keyboard": True}, ensure_ascii=False)} if menu else {}),
     }).encode("utf-8")
@@ -1821,28 +1840,142 @@ async def refresh_inventory():
     return len(rows)
 
 
+def review_source(name, title, kind, reason):
+    name = (name or "").lower().lstrip("@")
+    if not USERNAME.fullmatch(name):
+        return
+    with monitor.db:
+        monitor.db.execute("""INSERT INTO source_review VALUES(?,?,?,?,?)
+            ON CONFLICT(username) DO UPDATE SET title=excluded.title, kind=excluded.kind,
+            reason=excluded.reason, stamp=excluded.stamp""", (name, title[:160], kind, reason[:240], time.time()))
+
+
+def review_text(page=1):
+    rows = monitor.db.execute("""SELECT * FROM source_review WHERE kind IN ('approval','captcha')
+        AND NOT (kind='approval' AND EXISTS (SELECT 1 FROM sources s
+        WHERE s.username=source_review.username AND s.visible=1))
+        ORDER BY stamp DESC LIMIT 20 OFFSET ?""", ((page-1)*20,)).fetchall()
+    lines = ["🔐 Группы, требующие ручной проверки"]
+    if not rows:
+        lines.append("На этой странице нет групп с известной проверкой.")
+    for row in rows:
+        lines.append(f"• {row['title']} — {row['reason']}\nhttps://t.me/{row['username']}")
+    lines.append(f"/verify {page+1} — следующая страница\n/verified @username — отметить проверку пройденной.")
+    return "\n\n".join(lines)
+
+
+def available_count():
+    return monitor.db.execute("SELECT COUNT(*) FROM sources WHERE visible=1").fetchone()[0]
+
+
+def expansion_text():
+    total = available_count()
+    pending = monitor.db.execute("""SELECT COUNT(*) FROM source_review WHERE kind IN ('approval','captcha')
+        AND NOT (kind='approval' AND EXISTS (SELECT 1 FROM sources s
+        WHERE s.username=source_review.username AND s.visible=1))""").fetchone()[0]
+    candidates = monitor.db.execute("""SELECT COUNT(*) FROM candidates c WHERE NOT EXISTS(
+        SELECT 1 FROM sources s WHERE s.username=c.username AND s.visible=1)
+        AND NOT EXISTS(SELECT 1 FROM source_review r WHERE r.username=c.username)""").fetchone()[0]
+    blocked = monitor.setting("expand_blocked", "")
+    return (f"📡 Доступные источники: {total}/{SOURCE_TARGET}\n"
+            f"Кандидаты на проверку: {candidates}\n🔐 Ручная проверка: {pending}\n"
+            + (f"Автоподключение остановлено: {blocked}" if blocked else
+               ("Цель по числу доступных источников достигнута." if total >= SOURCE_TARGET else "Пополнение базы включено; учитываются ограничения Telegram.")))
+
+
+def pending_candidates(page=1):
+    rows = monitor.db.execute("""SELECT c.* FROM candidates c WHERE NOT EXISTS(
+        SELECT 1 FROM sources s WHERE s.username=c.username AND s.visible=1)
+        AND NOT EXISTS(SELECT 1 FROM source_review r WHERE r.username=c.username)
+        ORDER BY c.added DESC LIMIT 20 OFFSET ?""", ((page-1)*20,)).fetchall()
+    return expansion_text() + "\n\n" + "\n".join(f"• {r['title']} — https://t.me/{r['username']}" for r in rows) + f"\n/groups {page+1} — далее; /verify — ручная проверка."
+
+
+async def expand_public_sources():
+    # Only public, relevant groups. No joining private chats, solving challenges or sending ads.
+    async with discovery_lock:
+        now = time.time()
+        if monitor.setting("expand_blocked", "") or available_count() >= SOURCE_TARGET:
+            return
+        if now < max(float(monitor.setting("expand_next", "0")),
+                     float(monitor.setting("join_not_before", "0")),
+                     float(monitor.setting("api_not_before", "0"))):
+            return
+        monitor.set_setting("expand_next", now + EXPAND_INTERVAL)
+        rows = monitor.db.execute("""SELECT c.* FROM candidates c WHERE NOT EXISTS(
+            SELECT 1 FROM sources s WHERE s.username=c.username AND s.visible=1)
+            AND NOT EXISTS(SELECT 1 FROM source_review r WHERE r.username=c.username)
+            ORDER BY CASE WHEN c.origin='Telegram public search' THEN 0 ELSE 1 END, c.added DESC LIMIT ?""",
+            (min(EXPAND_BATCH, SOURCE_TARGET-available_count()),)).fetchall()
+        joined = 0
+        for row in rows:
+            name, title = row["username"], row["title"]
+            try:
+                entity = await client.get_entity(name)
+                title = getattr(entity, "title", "") or title
+                if not getattr(entity, "username", None) or not (
+                    getattr(entity, "megagroup", False) or getattr(entity, "broadcast", False)
+                ) or not SOURCE_NAME.search(title):
+                    review_source(name, title, "excluded", "Нет подходящей публичной группы")
+                    continue
+                if OUTSIDE.search(title) and not re.search(r"москв|мск|подмосков", title, re.I):
+                    review_source(name, title, "excluded", "Другая география")
+                    continue
+                if getattr(entity, "join_request", False):
+                    review_source(name, title, "approval", "Требуется одобрение администратора")
+                    continue
+                await client(JoinChannelRequest(entity), flood_sleep_threshold=0)
+                joined += 1
+                review_source(name, title, "joined", "Подключено")
+                print(f"EXPAND_JOIN_OK @{name}", flush=True)
+            except UserAlreadyParticipantError:
+                review_source(name, title, "joined", "Уже участник")
+            except FloodWaitError as error:
+                until = time.time() + max(int(error.seconds), 1)
+                monitor.set_setting("api_not_before", until)
+                monitor.set_setting("join_not_before", until)
+                print(f"EXPAND_WAIT {error.seconds}", flush=True)
+                break
+            except Exception as error:
+                reason = type(error).__name__
+                if reason in {"InviteRequestSentError", "ChatAdminRequiredError", "ChannelPrivateError", "InviteHashExpiredError"}:
+                    review_source(name, title, "approval", "Требуется ручная проверка доступа: " + reason)
+                elif reason in {"ChannelsTooMuchError", "UserRestrictedError", "PeerFloodError", "AuthKeyUnregisteredError", "SessionRevokedError", "PhoneNumberBannedError"}:
+                    monitor.set_setting("expand_blocked", reason)
+                    print(f"EXPAND_STOP {reason}", flush=True)
+                    break
+                else:
+                    review_source(name, title, "excluded", reason)
+            await asyncio.sleep(10)
+        await refresh_inventory()
+        print(f"EXPAND_SUMMARY joined={joined} visible={available_count()} target={SOURCE_TARGET}", flush=True)
+
+
 async def discover_public_sources():
     # Telegram's native public directory; no automatic joining or private-chat crawling.
     async with discovery_lock:
         now = time.time()
-        next_search = float(monitor.setting("discover_next", "0"))
+        next_search = max(float(monitor.setting("discover_next", "0")), float(monitor.setting("api_not_before", "0")))
         if now < next_search:
             return f"Следующий поиск через {max(1, int((next_search-now)/60))} мин. /groups — список кандидатов."
         index = int(monitor.setting("discover_index", "0"))
         query = DISCOVERY_QUERIES[index % len(DISCOVERY_QUERIES)]
-        monitor.set_setting("discover_next", now + 2*3600)
+        monitor.set_setting("discover_next", now + 3600)
         monitor.set_setting("discover_index", index + 1)
         try:
-            result = await client(SearchRequest(q=query, limit=20))
+            result = await client(SearchRequest(q=query, limit=20), flood_sleep_threshold=0)
             found = 0
             for chat in result.chats:
                 username = getattr(chat, "username", None)
                 title = getattr(chat, "title", "") or ""
-                if username and SOURCE_NAME.search(title):
+                if username and SOURCE_NAME.search(title) and (getattr(chat, "megagroup", False) or getattr(chat, "broadcast", False)):
                     found += int(monitor.add_candidate(username, title, "Telegram public search"))
-            return f"🔍 Поиск: {query}\nНовых кандидатов: {found}.\n/groups — проверить и вступить вручную."
+                    if getattr(chat, "join_request", False):
+                        review_source(username, title, "approval", "Требуется одобрение администратора")
+            return f"🔍 Поиск: {query}\nНовых кандидатов: {found}.\n/groups — кандидаты; /verify — ручная проверка."
         except FloodWaitError as error:
-            monitor.set_setting("discover_next", max(now + 2*3600, time.time() + int(error.seconds)))
+            monitor.set_setting("discover_next", max(now + 3600, time.time() + int(error.seconds)))
+            monitor.set_setting("api_not_before", time.time() + int(error.seconds))
             return "Telegram ограничил поиск. Повтор только после разрешённого интервала."
         except Exception as error:
             print("DISCOVERY ERROR:", type(error).__name__, flush=True)
@@ -1855,7 +1988,8 @@ async def source_maintenance_loop():
             await refresh_inventory()
             report = await discover_public_sources()
             if "Новых кандидатов:" in report:
-                await asyncio.to_thread(send_to_bot, report)
+                print(report.replace("\n", " | "), flush=True)
+            await expand_public_sources()
             now_msk = datetime.now(MSK)
             yesterday = (now_msk.date() - timedelta(days=1)).isoformat()
             if now_msk.hour >= 8 and monitor.setting("daily_report") != yesterday:
@@ -1865,7 +1999,7 @@ async def source_maintenance_loop():
             await asyncio.sleep(max(3600, int(error.seconds)))
         except Exception as error:
             print("MAINTENANCE ERROR:", type(error).__name__, flush=True)
-        await asyncio.sleep(3600)
+        await asyncio.sleep(300)
 
 
 async def winter_command(text):
@@ -1877,10 +2011,19 @@ async def winter_command(text):
     if command in {"/start", "/menu", "/help"}:
         await asyncio.to_thread(send_bot_part, ALL_STREAM_MENU, True)
     elif command == "/stats":
-        await asyncio.to_thread(send_to_bot, monitor.stats_text())
-    elif command in {"/groups", "/active"}:
+        await asyncio.to_thread(send_to_bot, monitor.stats_text() + "\n\n" + expansion_text())
+    elif command in {"/groups", "/active", "/verify"}:
         page = min(1000, max(1, int(parts[1]))) if len(parts) == 2 and parts[1].isdigit() and len(parts[1]) <= 4 else 1
-        response = monitor.groups_text(page) if command == "/groups" else monitor.active_text(page)
+        response = pending_candidates(page) if command == "/groups" else (review_text(page) if command == "/verify" else monitor.active_text(page))
+        await asyncio.to_thread(send_to_bot, response)
+    elif command == "/verified":
+        name = parts[1].lstrip("@").lower() if len(parts) == 2 else ""
+        if USERNAME.fullmatch(name):
+            with monitor.db:
+                monitor.db.execute("DELETE FROM source_review WHERE username=? AND kind IN ('captcha','approval')", (name,))
+            response = "Отметка снята. Если вступление завершено, сообщения будут поступать автоматически."
+        else:
+            response = "Формат: /verified @username"
         await asyncio.to_thread(send_to_bot, response)
     elif command == "/discover":
         await asyncio.to_thread(send_to_bot, await discover_public_sources())
@@ -1894,7 +2037,7 @@ async def winter_command(text):
             response = ("Кандидат добавлен: " if added else "Уже доступен или в базе: ") + "https://t.me/" + name
         await asyncio.to_thread(send_to_bot, response)
     elif command == "/settings":
-        await asyncio.to_thread(send_to_bot, "FILTER v12 — WINTER PRO\nТочные заявки: 7–10, потенциальные: 5–6.\nМосква и МО; неизвестные адреса не отсекаются.\nПоиск публичных источников не чаще 1 раза за 2 часа.\nПодключение групп вручную.\nДубли: 24 часа.")
+        await asyncio.to_thread(send_to_bot, "FILTER v12 — WINTER PRO\nТочные заявки: 7–10, потенциальные: 5–6.\nМосква и МО; неизвестные адреса не отсекаются.\nПоиск публичных источников не чаще 1 раза в час.\nЦель: 200 доступных источников. Одобрение и капча — вручную, /verify.\nНе более 6 кандидатов за час, остановка при ограничениях.\nДубли: 24 часа.")
     elif command.lstrip("/") in {*CATEGORIES, "all", "urgent", "long", "potential"}:
         await asyncio.to_thread(send_to_bot, monitor.leads_text(command.lstrip("/")))
     else:
@@ -2031,6 +2174,22 @@ async def handler(event):
         username = getattr(sender, "username", None)
         first_name = getattr(sender, "first_name", None)
         last_name = getattr(sender, "last_name", None)
+
+        # Only record challenge notices addressed to this account in an accessible group.
+        if getattr(sender, "bot", False) and chat_username and re.search(
+            r"капч|captcha|провер[кь]|подтверд|verify|не робот|not a robot", text_lower
+        ):
+            addressed = bool(getattr(event, "mentioned", False))
+            if not addressed and event.is_reply:
+                try:
+                    reply = await event.get_reply_message()
+                    addressed = bool(reply and reply.sender_id == MONITOR_ACCOUNT_ID)
+                except Exception:
+                    pass
+            if addressed:
+                review_source(chat_username, chat_name, "captcha", "Бот группы просит ручную проверку")
+                await asyncio.to_thread(send_to_bot, f"🔐 Требуется проверка в группе {chat_name}\nhttps://t.me/{chat_username}\n/verify — отдельный список.")
+                return
 
         if username and username.lower() == "spec_clients_bot":
             print("REJECT: собственный бот", flush=True)
@@ -2528,6 +2687,7 @@ async def join_approved_public_batch():
 
 
 async def main():
+    global MONITOR_ACCOUNT_ID
     print("\n" + "=" * 70, flush=True)
     print(
         "🚀 МОНИТОР ЗАЯВОК ЗАПУСКАЕТСЯ — FILTER v12 WINTER PRO",
@@ -2538,6 +2698,7 @@ async def main():
     await client.start()
 
     me = await client.get_me()
+    MONITOR_ACCOUNT_ID = me.id
 
     if getattr(me, "bot", False):
         raise RuntimeError(
@@ -2553,7 +2714,8 @@ async def main():
     # --------------------------------------------------------
     # АВТОВСТУПЛЕНИЕ В ПУБЛИЧНЫЕ ИСТОЧНИКИ ИЗ НАШЕЙ БАЗЫ
     # --------------------------------------------------------
-    join_report = await join_approved_public_batch()
+    join_report = {"joined": [], "failed": [], "skipped": []}
+    # The earlier one-time batches are complete. Periodic expansion handles remaining candidates.
     # Other sources stay candidates until separately approved.
     await refresh_inventory()
     for name in sorted(PRIORITY_SOURCE_USERNAMES):
