@@ -62,6 +62,19 @@ DATA_DIR = Path(os.getenv("MONITOR_DATA_DIR") or ("/data" if Path("/data").is_di
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 LEADS_CSV_PATH = os.getenv("LEADS_CSV_PATH", str(DATA_DIR / "leads.csv")).strip()
 monitor = MonitorState(DATA_DIR / "monitor.sqlite3")
+# A broader rotation of public group-title searches, without auto-joining.
+DISCOVERY_QUERIES = DISCOVERY_QUERIES + (
+    "самосвалы заявки", "самосвалы работа мск", "самосвал 20 кубов",
+    "самосвалы нерудка москва", "вывоз грунта МО", "снег самосвалы",
+    "вывоз снега МО", "погрузка снега", "снегоуборка Москва",
+    "зимнее содержание территорий", "уборка территории Москва",
+    "аренда JCB Москва", "экскаватор погрузчик заявки",
+    "мини погрузчик Москва", "Bobcat аренда МО", "спецтехника Люберцы",
+    "спецтехника Раменское", "спецтехника Подольск", "спецтехника Балашиха",
+    "строительные подряды Москва", "ЖКХ управляющие компании МО",
+    "логистические склады Подмосковье", "дорожные работы Москва",
+    "благоустройство Московская область",
+)
 discovery_lock = asyncio.Lock()
 inflight_leads = set()
 
@@ -1798,7 +1811,7 @@ async def discover_public_sources():
             return f"Следующий поиск через {max(1, int((next_search-now)/60))} мин. /groups — список кандидатов."
         index = int(monitor.setting("discover_index", "0"))
         query = DISCOVERY_QUERIES[index % len(DISCOVERY_QUERIES)]
-        monitor.set_setting("discover_next", now + 6*3600)
+        monitor.set_setting("discover_next", now + 2*3600)
         monitor.set_setting("discover_index", index + 1)
         try:
             result = await client(SearchRequest(q=query, limit=20))
@@ -1810,7 +1823,7 @@ async def discover_public_sources():
                     found += int(monitor.add_candidate(username, title, "Telegram public search"))
             return f"🔍 Поиск: {query}\nНовых кандидатов: {found}.\n/groups — проверить и вступить вручную."
         except FloodWaitError as error:
-            monitor.set_setting("discover_next", max(now + 6*3600, time.time() + int(error.seconds)))
+            monitor.set_setting("discover_next", max(now + 2*3600, time.time() + int(error.seconds)))
             return "Telegram ограничил поиск. Повтор только после разрешённого интервала."
         except Exception as error:
             print("DISCOVERY ERROR:", type(error).__name__, flush=True)
@@ -1861,7 +1874,7 @@ async def winter_command(text):
             response = ("Кандидат добавлен: " if added else "Уже доступен или в базе: ") + "https://t.me/" + name
         await asyncio.to_thread(send_to_bot, response)
     elif command == "/settings":
-        await asyncio.to_thread(send_to_bot, "FILTER v12 — WINTER PRO\nТочные заявки: 7–10, потенциальные: 5–6.\nМосква и МО; неизвестные адреса не отсекаются.\nПоиск публичных источников не чаще 1 раза за 6 часов.\nПодключение групп вручную.\nДубли: 24 часа.")
+        await asyncio.to_thread(send_to_bot, "FILTER v12 — WINTER PRO\nТочные заявки: 7–10, потенциальные: 5–6.\nМосква и МО; неизвестные адреса не отсекаются.\nПоиск публичных источников не чаще 1 раза за 2 часа.\nПодключение групп вручную.\nДубли: 24 часа.")
     elif command.lstrip("/") in {*CATEGORIES, "urgent", "long", "potential"}:
         await asyncio.to_thread(send_to_bot, monitor.leads_text(command.lstrip("/")))
     else:
@@ -2471,6 +2484,34 @@ async def main():
         "priemgrunta": "Приём грунта, самосвалы, Москва и МО",
         "spectekhnika_oborudovanie": "Спецтехника и оборудование — РФ",
         "samosvali_nerudnie_otvali": "Самосвалы и нерудные",
+        # Additional publicly listed candidates (not confirmed membership).
+        "spctehmoscow": "Биржа заказов спецтехники — Москва",
+        "spec_mos": "Спецтехника. Москва. Аренда",
+        "spectechnika": "Спецтехника МСК–СПБ — заказы",
+        "spectekhnika_msk": "Спецтехника МСК — заявки",
+        "mosrent": "Аренда спецтехники — Москва и МО",
+        "arenda_spetstekhnika": "Аренда спецтехники — Москва и другие города",
+        "samosvalwork": "Работа для самосвалов и тонаров",
+        "promecogroup": "Самосвалы Москва — вывоз мусора",
+        "specteh_zapchasti": "Спецтехника Москва и МО — заявки",
+        "nerudkamaterialmsk": "Нерудные материалы Москва и МО",
+        "samosvali_otvali_nerudnie": "Самосвалы, отвалы, нерудные",
+        "rabota_dlya_samosvalov_promsru": "Работа для самосвалов и тонаров PROMS",
+        "speczakazrf": "Спецтехника РФ — аренда, заказы",
+        "moscow_podryady": "Москва и МО — подряды и спецтехника",
+        "rentagzayavki": "Rentag — заявки на спецтехнику",
+        "spectehnika_msk1": "Аренда спецтехники Москва",
+        "ups2y1": "Нерудные материалы и самосвалы МСК",
+        "nerudkamck": "Нерудные материалы Москва и МО",
+        "bezprokladok": "Заявки — свалки, вторичка, нерудка",
+        "svobodnaya_tekhnika": "Свободная техника — Москва и Подмосковье",
+        "grun_pochvosmemi": "Грунт, почвосмеси",
+        "otvaly_svalki": "Отвалы, свалки, полигоны",
+        "snos_demontazh": "Снос и демонтаж",
+        "stroyka_remonts": "Стройка и ремонт Москва и МО",
+        "dorozhnye_raboty": "Дорожные работы",
+        "blagoustroystvo_mo_msk": "Благоустройство Москва и МО",
+        "rabotavmsk777": "Стройки Москвы и МО",
     }.items():
         monitor.add_candidate(name, title, "public directory")
 
