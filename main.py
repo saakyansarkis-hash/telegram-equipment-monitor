@@ -5,7 +5,7 @@ import time
 import hashlib
 import csv
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 import urllib.parse
 import urllib.request
@@ -17,7 +17,7 @@ from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.errors import FloodWaitError, UserAlreadyParticipantError
 from telethon.tl.functions.contacts import SearchRequest
 from winter_monitor import (MonitorState, winter_tags, winter_priority, CATEGORIES, MENU,
-    DISCOVERY_QUERIES, SOURCE_NAME, USERNAME, LONG, URGENT, OFFER, FOREIGN_ONLY, day_key)
+    DISCOVERY_QUERIES, SOURCE_NAME, USERNAME, LONG, URGENT, OFFER, FOREIGN_ONLY, OUTSIDE, MSK, day_key)
 
 
 # ============================================================
@@ -1824,10 +1824,11 @@ async def source_maintenance_loop():
             report = await discover_public_sources()
             if "Новых кандидатов:" in report:
                 await asyncio.to_thread(send_to_bot, report)
-            today = day_key()
-            if monitor.setting("daily_report") != today:
-                if await asyncio.to_thread(send_to_bot, monitor.stats_text()):
-                    monitor.set_setting("daily_report", today)
+            now_msk = datetime.now(MSK)
+            yesterday = (now_msk.date() - timedelta(days=1)).isoformat()
+            if now_msk.hour >= 8 and monitor.setting("daily_report") != yesterday:
+                if await asyncio.to_thread(send_to_bot, monitor.stats_text(yesterday)):
+                    monitor.set_setting("daily_report", yesterday)
         except FloodWaitError as error:
             await asyncio.sleep(max(3600, int(error.seconds)))
         except Exception as error:
@@ -1844,8 +1845,10 @@ async def winter_command(text):
         await asyncio.to_thread(send_bot_part, MENU, True)
     elif command == "/stats":
         await asyncio.to_thread(send_to_bot, monitor.stats_text())
-    elif command == "/groups":
-        await asyncio.to_thread(send_to_bot, monitor.groups_text())
+    elif command in {"/groups", "/active"}:
+        page = min(1000, max(1, int(parts[1]))) if len(parts) == 2 and parts[1].isdigit() and len(parts[1]) <= 4 else 1
+        response = monitor.groups_text(page) if command == "/groups" else monitor.active_text(page)
+        await asyncio.to_thread(send_to_bot, response)
     elif command == "/discover":
         await asyncio.to_thread(send_to_bot, await discover_public_sources())
     elif command == "/addgroup":
@@ -2065,7 +2068,7 @@ async def handler(event):
                     classification["equipment_found"].append(CATEGORIES[tag])
             classification["is_work_lead"] = bool(classification["work_found"] or classification["contract_found"])
         elif is_only_unwanted_equipment(text_lower, classification) or (
-            FOREIGN_ONLY.search(text_lower) and not classification["equipment_found"] and not classification["work_found"]
+            FOREIGN_ONLY.search(text_lower) and not classification["equipment_found"]
         ):
             return
         if not winter and any(x in classification["contract_found"] for x in ("требуется бригада", "ищем бригаду")) and not classification["work_found"]:
@@ -2149,6 +2152,9 @@ async def handler(event):
                     return
                 geo_status = "unknown"
 
+        if winter and not location_found and OUTSIDE.search(text_lower):
+            return
+
         print("Тип:", lead_type, flush=True)
         print(
             "География:",
@@ -2174,7 +2180,7 @@ async def handler(event):
         # ----------------------------------------------------
         # АНТИДУБЛЬ
         # ----------------------------------------------------
-        contact_key = phone or tg_contact or ""
+        contact_key = phone or extract_telegram_contact(text) or ""
 
         duplicate, candidate_key = is_duplicate_lead(
             text,
@@ -2202,7 +2208,7 @@ async def handler(event):
         )
 
         if winter:
-            score = winter_priority(text_lower, bool(location_found), bool(phone or tg_contact))[0]
+            score = winter_priority(text_lower, bool(find_pattern_labels(text_lower, LOCAL_GEO_PATTERNS)), bool(phone or tg_contact))[0]
             if not location_found and not (phone or tg_contact):
                 score = min(score, 6)
         if score < (5 if winter else 7):
@@ -2451,6 +2457,22 @@ async def main():
     await refresh_inventory()
     for name in sorted(PRIORITY_SOURCE_USERNAMES):
         monitor.add_candidate(name, name, "existing base")
+    # Publicly listed candidate sources, not verified membership/permission.
+    # https://search-t.me/channel/spectexnikaa
+    # https://search-t.me/channel/spectehnikamsk
+    # https://t.me/s/Goryachie_Zakazy?before=406
+    # https://telepilotpro.com/telegram-directory/priemgrunta
+    # https://ru.intelegram.one/chat/spectekhnika_oborudovanie
+    for name, title in {
+        "spectexnikaa": "Мск и МО — заявки на спецтехнику",
+        "spectehnikamsk": "Запросы и заказы спецтехники Москва и МО",
+        "samosval_mo_msk": "Самосвал МО МСК",
+        "sbor_postov": "Посты групп: нерудные, аренда спецтехники",
+        "priemgrunta": "Приём грунта, самосвалы, Москва и МО",
+        "spectekhnika_oborudovanie": "Спецтехника и оборудование — РФ",
+        "samosvali_nerudnie_otvali": "Самосвалы и нерудные",
+    }.items():
+        monitor.add_candidate(name, title, "public directory")
 
     # Даём Telegram немного времени обновить список диалогов после вступления.
     if join_report["joined"]:
@@ -2529,7 +2551,7 @@ async def main():
         "🔁 Дубли: не чаще 1 раза за 24 часа."
     )
 
-    if send_to_bot(test_message):
+    if await asyncio.to_thread(send_to_bot, test_message):
         print(
             "✅ ТЕСТОВОЕ СООБЩЕНИЕ В БОТА ОТПРАВЛЕНО",
             flush=True,
@@ -2556,6 +2578,7 @@ async def main():
         crm_bot_loop()
     )
 
+    await asyncio.to_thread(send_bot_part, MENU, True)
     asyncio.create_task(source_maintenance_loop())
     await client.run_until_disconnected()
 
