@@ -91,6 +91,24 @@ DISCOVERY_QUERIES = DISCOVERY_QUERIES + (
     "логистические склады Подмосковье", "дорожные работы Москва",
     "благоустройство Московская область",
 )
+# Targeted regional searches supplement the original nationwide queries.
+# Do not search more often during Telegram-imposed cooldowns.
+REGIONAL_CITIES = (
+    "Люберцы", "Котельники", "Дзержинский", "Лыткарино", "Жуковский",
+    "Раменское", "Балашиха", "Реутов", "Красково", "Томилино",
+    "Домодедово", "Видное", "Подольск", "Щербинка", "Троицк",
+    "Химки", "Красногорск", "Одинцово", "Мытищи", "Королёв",
+    "Пушкино", "Щёлково", "Долгопрудный", "Лобня", "Истра",
+    "Ногинск", "Электросталь", "Бронницы", "Воскресенск", "Коломна",
+    "Чехов", "Серпухов", "Наро-Фоминск", "Дмитров", "Солнечногорск",
+)
+MOSCOW_DISTRICTS = ("ЮВАО", "ВАО", "ЮАО", "ЮЗАО", "НАО", "ТиНАО",
+                    "САО", "СВАО", "СЗАО", "ЗАО", "ЦАО", "Зеленоград")
+LOCAL_SOURCE_TOPICS = ("спецтехника", "самосвалы", "вывоз снега", "строительные заказы")
+REGIONAL_QUERIES = tuple(
+    f"{topic} {city}" for topic in LOCAL_SOURCE_TOPICS
+    for city in REGIONAL_CITIES + MOSCOW_DISTRICTS
+)
 discovery_lock = asyncio.Lock()
 inflight_leads = set()
 
@@ -1960,7 +1978,7 @@ async def expand_public_sources():
         rows = monitor.db.execute("""SELECT c.* FROM candidates c WHERE NOT EXISTS(
             SELECT 1 FROM sources s WHERE s.username=c.username AND s.visible=1)
             AND NOT EXISTS(SELECT 1 FROM source_review r WHERE r.username=c.username)
-            ORDER BY CASE WHEN c.origin='Telegram public search' THEN 0 ELSE 1 END, c.added DESC LIMIT ?""",
+            ORDER BY CASE WHEN c.origin='public catalog regional' THEN 0 WHEN c.origin='Telegram public search' THEN 1 ELSE 2 END, c.added DESC LIMIT ?""",
             (min(EXPAND_BATCH, SOURCE_TARGET-available_count()),)).fetchall()
         joined = 0
         for row in rows:
@@ -2017,8 +2035,14 @@ async def discover_public_sources():
         if now < next_search:
             return f"Следующий поиск через {max(1, int((next_search-now)/60))} мин. /groups — список кандидатов."
         index = int(monitor.setting("discover_index", "0"))
-        query = DISCOVERY_QUERIES[index % len(DISCOVERY_QUERIES)]
-        monitor.set_setting("discover_next", now + 3600)
+        # Alternate established queries with regional terms to avoid delaying winter searches.
+        regional_index = int(monitor.setting("regional_discover_index", "0"))
+        if index % 2:
+            query = REGIONAL_QUERIES[regional_index % len(REGIONAL_QUERIES)]
+            monitor.set_setting("regional_discover_index", regional_index + 1)
+        else:
+            query = DISCOVERY_QUERIES[(index // 2) % len(DISCOVERY_QUERIES)]
+        monitor.set_setting("discover_next", now + 1800)
         monitor.set_setting("discover_index", index + 1)
         try:
             result = await client(SearchRequest(q=query, limit=20), flood_sleep_threshold=0)
@@ -2032,7 +2056,7 @@ async def discover_public_sources():
                         review_source(username, title, "approval", "Требуется одобрение администратора")
             return f"🔍 Поиск: {query}\nНовых кандидатов: {found}.\n/groups — кандидаты; /verify — ручная проверка."
         except FloodWaitError as error:
-            monitor.set_setting("discover_next", max(now + 3600, time.time() + int(error.seconds)))
+            monitor.set_setting("discover_next", max(now + 1800, time.time() + int(error.seconds)))
             monitor.set_setting("api_not_before", time.time() + int(error.seconds))
             return "Telegram ограничил поиск. Повтор только после разрешённого интервала."
         except Exception as error:
@@ -2109,7 +2133,7 @@ async def winter_command(text):
             response = ("Кандидат добавлен: " if added else "Уже доступен или в базе: ") + "https://t.me/" + name
         await asyncio.to_thread(send_to_bot, response)
     elif command == "/settings":
-        await asyncio.to_thread(send_to_bot, "FILTER v12 — WINTER PRO\nТочные заявки: 7–10, потенциальные: 5–6.\nМосква и МО; неизвестные адреса не отсекаются.\nПоиск публичных источников не чаще 1 раза в час.\nЦель: 200 доступных источников. Одобрение и капча — вручную, /verify.\nНе более 6 кандидатов за час, остановка при ограничениях.\nДубли: 24 часа.")
+        await asyncio.to_thread(send_to_bot, "FILTER v12 — WINTER PRO\nТочные заявки: 7–10, потенциальные: 5–6.\nМосква и МО; неизвестные адреса не отсекаются.\nПоиск публичных источников не чаще 1 раза в 30 минут. При ограничениях Telegram — пауза.\nЦель: 200 доступных источников. Одобрение и капча — вручную, /verify.\nНе более 6 кандидатов за час, остановка при ограничениях.\nДубли: 24 часа.")
     elif command.lstrip("/") in {*CATEGORIES, "all", "urgent", "long", "potential"}:
         await asyncio.to_thread(send_to_bot, monitor.leads_text(command.lstrip("/")))
     else:
@@ -2810,6 +2834,27 @@ async def main():
     join_report = {"joined": [], "failed": [], "skipped": []}
     # The earlier one-time batches are complete. Periodic expansion handles remaining candidates.
     # Other sources stay candidates until separately approved.
+    await refresh_inventory()
+    # Publicly documented candidate chats, not yet verified by the monitor.
+    # Catalogs: tgcatalog.org/chats/construction; Telegram public group pages;
+    # tgland.ru/telegram/catalog/group/cuv1-stroiteli-moskvy-chat.
+    for name, title in {
+        "remstroyresurs_rf": "РемСтройРесурс РФ — стройка и аренда техники",
+        "stroitely_top": "Строители Москвы — чат",
+        "stroika_mo": "Строительный чат №1",
+        "moskva_rabota_spectehnika": "Работа и спецтехника Москва",
+        "otdelka_msk": "Строительство и отделка Москва МО",
+        "speczayavka": "СпецЗаявка — бесплатный сервис (проверить открытые контакты)",
+        "tehzakaz": "Заказы спецтехники Москва и область",
+        "mosrent": "Открытая группа аренды спецтехники Москва",
+        "stroiteli_msk_1": "Строительные подряды Москва и МО",
+        "arenda_spetstekhniki_msk": "Аренда спецтехники Москва и МО",
+    }.items():
+        if not source_paid(name, title):
+            monitor.add_candidate(name, title, "public catalog regional")
+    # This public channel advertises paid lead groups. Do not monitor or join it.
+    review_source("arendatehnikimoskvamo", "Техника ИЗ сервис заявок", "paid",
+                  "Публичное описание предлагает подключение к платным группам")
     await refresh_inventory()
     for name in sorted(PRIORITY_SOURCE_USERNAMES):
         monitor.add_candidate(name, name, "existing base")
