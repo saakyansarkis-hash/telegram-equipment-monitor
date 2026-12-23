@@ -1632,6 +1632,7 @@ ALL_STREAM_MENU = (
     "🔍 Найти группы — поиск новых источников.\n"
     "📊 Статистика — результаты мониторинга.\n"
     "🔐 Требуется проверка — группы с одобрением или капчей; проверяешь сам.\n"
+    "🚫 Платные источники — исключённые каналы; /exclude @username — исключить источник.\n"
     "Ничего выбирать для получения уведомлений не нужно."
 )
 MENU_ALIASES = {
@@ -1640,6 +1641,7 @@ MENU_ALIASES = {
     "🔍 Найти группы": "/discover",
     "📊 Статистика": "/stats",
     "🔐 Требуется проверка": "/verify",
+    "🚫 Платные источники": "/paid",
     "⚙️ Настройки": "/settings",
     "🏠 Меню": "/menu",
 }
@@ -1655,7 +1657,7 @@ def send_bot_part(message, menu=False):
         **({"reply_markup": json.dumps({"keyboard": [
             [{"text": "📋 Все заявки"}],
             [{"text": "📡 Группы"}, {"text": "🔍 Найти группы"}],
-            [{"text": "🔐 Требуется проверка"}],
+            [{"text": "🔐 Требуется проверка"}, {"text": "🚫 Платные источники"}],
             [{"text": "📊 Статистика"}, {"text": "⚙️ Настройки"}],
         ], "resize_keyboard": True}, ensure_ascii=False)} if menu else {}),
     }).encode("utf-8")
@@ -1831,11 +1833,64 @@ def get_bot_updates(offset=None):
         return []
 
 
+# Paid lead aggregators are not customer contacts. Keep mixed discussion groups.
+PAYWALL_CONTACT = re.compile(
+    r"(?:контакт\w*|телефон\w*|номер\w*|данные\s+заказчик\w*)\s*(?:заказчик\w*|клиент\w*)?\s*[:—-]?\s*(?:скрыт\w*|закрыт\w*|недоступ\w*|доступ\w*\s+(?:после|только|по\s+подписк\w*))"
+    r"|(?:открыть|получить|узнать|показать|купить|разблокировать)\s+(?:прямые\s+)?(?:контакт\w*|телефон\w*|номер\w*)"
+    r"|(?:оплат\w*|куп\w*|оформ\w*|подпис\w*|тариф\w*|премиум|premium|vip)\s*.{0,85}(?:доступ\w*\s+к\s+(?:контакт\w*|заявк\w*)|(?:контакт\w*|телефон\w*)\s+заказчик\w*)"
+    r"|(?:контакт\w*|телефон\w*)\s*.{0,65}(?:после\s+оплат\w*|по\s+подписк\w*|платн\w*\s+доступ|в\s+платн\w*\s+бот\w*)"
+    r"|(?:полная\s+заявка|полный\s+текст|связь\s+с\s+заказчик\w*)\s*.{0,65}(?:в\s+бот\w*|по\s+подписк\w*|после\s+оплат\w*)",
+    re.I | re.S,
+)
+PAID_SOURCE_TITLE = re.compile(r"(?:платн\w+\s+(?:заявк\w*|доступ\w*|подписк\w*)|заявк\w*\s+(?:по\s+подписк\w*|за\s+деньги)|контакт\w*\s+за\s+плат\w*)", re.I)
+
+
+def excluded_source(name):
+    name = (name or "").lower().lstrip("@")
+    return bool(name and monitor.db.execute(
+        "SELECT 1 FROM source_review WHERE username=? AND kind='paid'", (name,)
+    ).fetchone())
+
+
+def source_paid(name, title):
+    return excluded_source(name) or bool(PAID_SOURCE_TITLE.search(title or ""))
+
+
+def direct_contact(text, source_username=None):
+    """Only explicit contact mentions, not an aggregator's @bot or channel handle."""
+    source = (source_username or "").lower().lstrip("@")
+    for match in re.finditer(r"(?<!\w)@([A-Za-z0-9_]{5,32})|(?:https?://)?t\.me/([A-Za-z0-9_]{5,32})(?![\w/])", text or "", re.I):
+        name = match.group(1) or match.group(2)
+        low = name.lower()
+        if low.endswith("bot") or low == source or low in {"joinchat", "telegram", "share", "iv"}:
+            continue
+        before = (text or "")[max(0, match.start()-90):match.start()]
+        if re.search(r"(?:канал|подпис|реклам|админ|поддержк|support|менеджер\s+канала)", before, re.I):
+            continue
+        if re.search(r"(?:контакт|заказчик|связ|писать|пишите|написать|личк|личн|обращ|звон|диспетчер)", before, re.I):
+            return "@" + name
+    return None
+
+
+def paid_gate(text, markup):
+    chunks = [text or ""]
+    for row in getattr(markup, "rows", []) or []:
+        for button in getattr(row, "buttons", []) or []:
+            chunks.append(getattr(button, "text", "") or "")
+    return bool(PAYWALL_CONTACT.search("\n".join(chunks)))
+
+
 async def refresh_inventory():
     rows = []
     async for dialog in client.iter_dialogs():
         if dialog.is_group or dialog.is_channel:
-            rows.append((dialog.id, dialog.name or "Без названия", getattr(dialog.entity, "username", None)))
+            name = getattr(dialog.entity, "username", None)
+            title = dialog.name or "Без названия"
+            if source_paid(name, title):
+                if name:
+                    review_source(name, title, "paid", "Платный источник: скрытые контакты")
+                continue
+            rows.append((dialog.id, title, name))
     monitor.inventory(rows)
     return len(rows)
 
@@ -1918,6 +1973,9 @@ async def expand_public_sources():
                 ) or not SOURCE_NAME.search(title):
                     review_source(name, title, "excluded", "Нет подходящей публичной группы")
                     continue
+                if source_paid(name, title):
+                    review_source(name, title, "paid", "Платный источник: скрытые контакты")
+                    continue
                 if OUTSIDE.search(title) and not re.search(r"москв|мск|подмосков", title, re.I):
                     review_source(name, title, "excluded", "Другая география")
                     continue
@@ -1968,9 +2026,9 @@ async def discover_public_sources():
             for chat in result.chats:
                 username = getattr(chat, "username", None)
                 title = getattr(chat, "title", "") or ""
-                if username and SOURCE_NAME.search(title) and (getattr(chat, "megagroup", False) or getattr(chat, "broadcast", False)):
+                if username and not source_paid(username, title) and SOURCE_NAME.search(title) and (getattr(chat, "megagroup", False) or getattr(chat, "broadcast", False)):
                     found += int(monitor.add_candidate(username, title, "Telegram public search"))
-                    if getattr(chat, "join_request", False):
+                    if getattr(chat, "join_request", False) and not excluded_source(username):
                         review_source(username, title, "approval", "Требуется одобрение администратора")
             return f"🔍 Поиск: {query}\nНовых кандидатов: {found}.\n/groups — кандидаты; /verify — ручная проверка."
         except FloodWaitError as error:
@@ -2015,6 +2073,20 @@ async def winter_command(text):
     elif command in {"/groups", "/active", "/verify"}:
         page = min(1000, max(1, int(parts[1]))) if len(parts) == 2 and parts[1].isdigit() and len(parts[1]) <= 4 else 1
         response = pending_candidates(page) if command == "/groups" else (review_text(page) if command == "/verify" else monitor.active_text(page))
+        await asyncio.to_thread(send_to_bot, response)
+    elif command == "/paid":
+        rows = monitor.db.execute("SELECT title,username FROM source_review WHERE kind='paid' ORDER BY stamp DESC LIMIT 25").fetchall()
+        response = "🚫 Исключённые платные источники:\n" + ("\n".join(f"• {row['title']} — https://t.me/{row['username']}" for row in rows) or "Пока нет подтверждённых платных каналов.")
+        await asyncio.to_thread(send_to_bot, response)
+    elif command == "/exclude":
+        name = parts[1].removeprefix("https://t.me/").lstrip("@").strip("/").lower() if len(parts) == 2 else ""
+        if USERNAME.fullmatch(name):
+            review_source(name, name, "paid", "Исключён владельцем")
+            with monitor.db:
+                monitor.db.execute("UPDATE sources SET visible=0 WHERE username=?", (name,))
+            response = f"🚫 @{name} исключён из мониторинга. Подписку аккаунта не меняю."
+        else:
+            response = "Формат: /exclude @username"
         await asyncio.to_thread(send_to_bot, response)
     elif command == "/verified":
         name = parts[1].lstrip("@").lower() if len(parts) == 2 else ""
@@ -2144,6 +2216,8 @@ async def handler(event):
 
         chat_username = getattr(chat, "username", None)
         source_id = str(event.chat_id)
+        if source_paid(chat_username, chat_name):
+            return
         monitor.source(source_id, chat_name, chat_username)
         monitor.count(source_id, "received")
         tags = winter_tags(text_lower)
@@ -2190,6 +2264,25 @@ async def handler(event):
                 review_source(chat_username, chat_name, "captcha", "Бот группы просит ручную проверку")
                 await asyncio.to_thread(send_to_bot, f"🔐 Требуется проверка в группе {chat_name}\nhttps://t.me/{chat_username}\n/verify — отдельный список.")
                 return
+
+        # A person's original message remains usable without a telephone.
+        # Automated or broadcast posts must expose an actual customer contact.
+        from telethon.tl.types import User
+        sender_is_bot = bool(getattr(sender, "bot", False) or (username and username.lower().endswith("bot")))
+        original_person = isinstance(sender, User) and not sender_is_bot and not getattr(event.message, "fwd_from", None)
+        explicit_contact = direct_contact(text, chat_username)
+        direct_phone = find_phone(text)
+        gate = paid_gate(text, getattr(event.message, "reply_markup", None))
+        if gate and not (direct_phone or explicit_contact):
+            if getattr(chat, "broadcast", False) and chat_username:
+                review_source(chat_username, chat_name, "paid", "Контакты заказчика скрыты")
+                with monitor.db:
+                    monitor.db.execute("UPDATE sources SET visible=0 WHERE id=?", (source_id,))
+            print(f"REJECT_PAID_CONTACT source={source_id}", flush=True)
+            return
+        if not original_person and not (direct_phone or explicit_contact):
+            print(f"REJECT_NO_DIRECT_CONTACT source={source_id}", flush=True)
+            return
 
         if username and username.lower() == "spec_clients_bot":
             print("REJECT: собственный бот", flush=True)
@@ -2359,7 +2452,7 @@ async def handler(event):
         # КОНТАКТЫ / ДВА ПОТОКА
         # ----------------------------------------------------
         phone = find_phone(text)
-        tg_contact = extract_telegram_contact(text) or ("@" + username if username else None)
+        tg_contact = explicit_contact or ("@" + username if original_person and username else None)
         big_lead, big_reasons = detect_big_lead(text_lower)
 
         # Для качества оставляем заявки, где есть прямой контакт:
@@ -2372,7 +2465,7 @@ async def handler(event):
         # ----------------------------------------------------
         # АНТИДУБЛЬ
         # ----------------------------------------------------
-        contact_key = phone or extract_telegram_contact(text) or ""
+        contact_key = phone or explicit_contact or ""
 
         duplicate, candidate_key = is_duplicate_lead(
             text,
@@ -2840,7 +2933,7 @@ async def main():
         "🚜 Наша техника: экскаватор-погрузчик, мини-погрузчик, HOWO/самосвал, каток.\n"
         "🏗 Наши работы: асфальтирование, благоустройство, основания, бордюры, земляные работы, вывоз/погрузка грунта.\n\n"
         "📍 Москва и Московская область. Ближайшие районы — приоритет.\n"
-        "📞 Контакт необязателен. Ссылка на оригинал, если доступна.\n"
+        "📞 Платные агрегаторы и автоматические посты без открытого контакта исключаются. Оригинальные заявки людей остаются.\n"
         "🔁 Дубли: не чаще 1 раза за 24 часа."
     )
 
