@@ -1854,7 +1854,7 @@ def get_bot_updates(offset=None):
 # Paid lead aggregators are not customer contacts. Keep mixed discussion groups.
 PAYWALL_CONTACT = re.compile(
     r"(?:контакт\w*|телефон\w*|номер\w*|данные\s+заказчик\w*)\s*(?:заказчик\w*|клиент\w*)?\s*[:—-]?\s*(?:скрыт\w*|закрыт\w*|недоступ\w*|доступ\w*\s+(?:после|только|по\s+подписк\w*))"
-    r"|(?:открыть|получить|узнать|показать|купить|разблокировать)\s+(?:прямые\s+)?(?:контакт\w*|телефон\w*|номер\w*)"
+    r"|(?:открыть|получить|узнать|показать|посмотреть|смотреть|купить|разблокировать)\s+(?:прямые\s+)?(?:контакт\w*|телефон\w*|номер\w*)"
     r"|(?:оплат\w*|куп\w*|оформ\w*|подпис\w*|тариф\w*|премиум|premium|vip)\s*.{0,85}(?:доступ\w*\s+к\s+(?:контакт\w*|заявк\w*)|(?:контакт\w*|телефон\w*)\s+заказчик\w*)"
     r"|(?:контакт\w*|телефон\w*)\s*.{0,65}(?:после\s+оплат\w*|по\s+подписк\w*|платн\w*\s+доступ|в\s+платн\w*\s+бот\w*)"
     r"|(?:полная\s+заявка|полный\s+текст|связь\s+с\s+заказчик\w*)\s*.{0,65}(?:в\s+бот\w*|по\s+подписк\w*|после\s+оплат\w*)",
@@ -1863,9 +1863,14 @@ PAYWALL_CONTACT = re.compile(
 PAID_SOURCE_TITLE = re.compile(r"(?:платн\w+\s+(?:заявк\w*|доступ\w*|подписк\w*)|заявк\w*\s+(?:по\s+подписк\w*|за\s+деньги)|контакт\w*\s+за\s+плат\w*)", re.I)
 
 
+# Owner confirmed this source sells access to the customer's phone.
+OWNER_EXCLUDED_SOURCE = "arendaspecteh_stroika"
+OWNER_EXCLUDED_CHAT_ID = "-1002411468177"
+
+
 def excluded_source(name):
     name = (name or "").lower().lstrip("@")
-    return bool(name and monitor.db.execute(
+    return name == OWNER_EXCLUDED_SOURCE or bool(name and monitor.db.execute(
         "SELECT 1 FROM source_review WHERE username=? AND kind='paid'", (name,)
     ).fetchone())
 
@@ -1904,7 +1909,7 @@ async def refresh_inventory():
         if dialog.is_group or dialog.is_channel:
             name = getattr(dialog.entity, "username", None)
             title = dialog.name or "Без названия"
-            if source_paid(name, title):
+            if str(dialog.id) == OWNER_EXCLUDED_CHAT_ID or source_paid(name, title):
                 if name:
                     review_source(name, title, "paid", "Платный источник: скрытые контакты")
                 continue
@@ -2240,7 +2245,8 @@ async def handler(event):
 
         chat_username = getattr(chat, "username", None)
         source_id = str(event.chat_id)
-        if source_paid(chat_username, chat_name):
+        if source_id == OWNER_EXCLUDED_CHAT_ID or source_paid(chat_username, chat_name):
+            print(f"REJECT_EXCLUDED_SOURCE source={source_id}", flush=True)
             return
         monitor.source(source_id, chat_name, chat_username)
         monitor.count(source_id, "received")
@@ -2297,7 +2303,8 @@ async def handler(event):
         explicit_contact = direct_contact(text, chat_username)
         direct_phone = find_phone(text)
         gate = paid_gate(text, getattr(event.message, "reply_markup", None))
-        if gate and not (direct_phone or explicit_contact):
+        # A contact-reveal button is not a direct customer contact, even if an aggregator username is mentioned.
+        if gate and not direct_phone and (not original_person or not explicit_contact):
             if getattr(chat, "broadcast", False) and chat_username:
                 review_source(chat_username, chat_name, "paid", "Контакты заказчика скрыты")
                 with monitor.db:
@@ -2853,6 +2860,8 @@ async def main():
         if not source_paid(name, title):
             monitor.add_candidate(name, title, "public catalog regional")
     # This public channel advertises paid lead groups. Do not monitor or join it.
+    review_source(OWNER_EXCLUDED_SOURCE, "Аренда спецтехники | Строительство", "paid",
+                  "Владелец подтвердил: номер заказчика показывается за деньги")
     review_source("arendatehnikimoskvamo", "Техника ИЗ сервис заявок", "paid",
                   "Публичное описание предлагает подключение к платным группам")
     await refresh_inventory()
