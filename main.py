@@ -109,6 +109,20 @@ REGIONAL_QUERIES = tuple(
     f"{topic} {city}" for topic in LOCAL_SOURCE_TOPICS
     for city in REGIONAL_CITIES + MOSCOW_DISTRICTS
 )
+# Broad industry chat names generally match more sources than a single town.
+DUMP_BROAD_QUERIES = (
+    "отвалы", "прием грунта", "полигоны", "грунт Москва", "отвалы грунт",
+    "нерудные материалы Москва", "ОССиГ", "стройотходы", "прием отходов",
+    "строительный мусор", "вторичка бой", "асфальтный бой",
+    "бетонный бой", "переработка отходов", "карьеры перевалки",
+    "самосвалы грунт", "отвалы МО", "утилизация грунта",
+    "прием асфальта", "прием строительного мусора",
+)
+DUMP_LOCAL_AREAS = ("ЮВАО", "Люберцы", "Островцы", "Жуковский", "Раменское",
+    "Лыткарино", "Котельники", "Дзержинский", "Томилино", "Красково",
+    "Малаховка", "Быково", "Чулково", "Мячково", "Софьино", "Бронницы",
+    "Молоково", "Октябрьский", "Марусино", "Новорязанское шоссе",
+    "Некрасовка", "Капотня", "Печатники", "Люблино")
 DUMP_SEARCH_QUERIES = (
     "прием грунта Люберцы", "отвалы Островцы", "прием грунта Жуковский",
     "отвалы Раменское", "прием строительного мусора ЮВАО",
@@ -116,7 +130,8 @@ DUMP_SEARCH_QUERIES = (
     "прием грунта Котельники", "отвалы Москва МО", "полигоны строительные отходы МО",
     "прием асфальта Люберцы", "прием грунта Томилино", "прием бетона Жуковский",
     "прием грунта Софьино", "отвалы Бронницы", "переработка строительных отходов ЮВАО",
-)
+) + tuple(f"{topic} {area}" for area in DUMP_LOCAL_AREAS
+          for topic in ("прием грунта", "отвал", "прием строительного мусора", "прием асфальтного боя", "прием бетона"))
 discovery_lock = asyncio.Lock()
 dump_inflight = set()
 monitor.db.execute("""CREATE TABLE IF NOT EXISTS dump_sites (
@@ -1929,12 +1944,18 @@ DUMP_EXTRA_GEO = {
     "Островцы": [r"\b(?:островц|остравц)\w*\b"],
     "Михнево (Люберцы)": [r"\bмихнев\w*\b.{0,45}\bлюберц\w*\b"],
     "Молоково": [r"\bмолоков\w*\b"],
+    "Чулково": [r"\bчулков\w*\b"],
+    "Мячково": [r"\bмячков\w*\b"],
+    "Новорязанское шоссе": [r"\bноворязанск\w*\s+(?:шоссе|ш\b)"],
+    "Октябрьский (МО, уточнить)": [r"\bоктябрьск\w*\b.{0,50}\b(?:мо|московск\w*\s+обл\w*)\b"],
 }
 DUMP_SOURCE = re.compile(r"\b(?:отвал\w*|полигон\w*|стро[йи][\s-]*мусор\w*|асфальтобо\w*|утилизац\w*|переработк\w*|прием\w*\s+(?:грунт\w*|отход\w*|асфальт\w*|бетон\w*|мусор\w*))\b", re.I)
 
 
 def matching_source_title(title):
-    return bool(SOURCE_NAME.search(title or "") or DUMP_SOURCE.search(normalize_text(title)))
+    normalized = normalize_text(title)
+    return bool(SOURCE_NAME.search(title or "") or DUMP_SOURCE.search(normalized)
+                or re.search(r"вторичк|\bбой\b|карьер|перевалк|оссиг|стройотход|профсоюз\s+msk", normalized, re.I))
 
 
 def classify_dump(text):
@@ -2144,15 +2165,19 @@ async def discover_public_sources():
         index = int(monitor.setting("discover_index", "0"))
         # Alternate established queries with regional terms to avoid delaying winter searches.
         regional_index = int(monitor.setting("regional_discover_index", "0"))
-        if index % 3 == 2:
+        if index % 4 == 2:
+            broad_index = int(monitor.setting("dump_broad_index", "0"))
+            query = DUMP_BROAD_QUERIES[broad_index % len(DUMP_BROAD_QUERIES)]
+            monitor.set_setting("dump_broad_index", broad_index + 1)
+        elif index % 4 == 3:
             dump_index = int(monitor.setting("dump_discover_index", "0"))
             query = DUMP_SEARCH_QUERIES[dump_index % len(DUMP_SEARCH_QUERIES)]
             monitor.set_setting("dump_discover_index", dump_index + 1)
-        elif index % 3 == 1:
+        elif index % 4 == 1:
             query = REGIONAL_QUERIES[regional_index % len(REGIONAL_QUERIES)]
             monitor.set_setting("regional_discover_index", regional_index + 1)
         else:
-            query = DISCOVERY_QUERIES[(index // 3) % len(DISCOVERY_QUERIES)]
+            query = DISCOVERY_QUERIES[(index // 4) % len(DISCOVERY_QUERIES)]
         monitor.set_setting("discover_next", now + 1800)
         monitor.set_setting("discover_index", index + 1)
         try:
@@ -2977,6 +3002,18 @@ async def main():
     review_source("arendatehnikimoskvamo", "Техника ИЗ сервис заявок", "paid",
                   "Публичное описание предлагает подключение к платным группам")
     await refresh_inventory()
+    # Public references from Telegram pages; membership and type are checked before joining.
+    # https://t.me/otvalmoskva ; https://t.me/vtorichka_boy
+    # https://t.me/s/Goryachie_Zakazy?before=343 ; https://t.me/s/Msk_regionstroy
+    for name, title in {
+        "otvalmoskva": "Отвалы / грунт / Москва",
+        "vtorichka_boy": "Вторичка бой",
+        "otvaly_svalki": "Отвалы свалки полигоны",
+        "karrery": "Карьеры перевалки",
+        "msk_regionstroy": "PROFсоюз MSK — стройка и прием грунта",
+    }.items():
+        if not source_paid(name, title):
+            monitor.add_candidate(name, title, "public catalog regional")
     for name in sorted(PRIORITY_SOURCE_USERNAMES):
         monitor.add_candidate(name, name, "existing base")
     for name in APPROVED_JOIN_BATCH:
