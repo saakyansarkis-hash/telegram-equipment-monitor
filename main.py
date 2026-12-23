@@ -117,6 +117,17 @@ DUMP_BROAD_QUERIES = (
     "бетонный бой", "переработка отходов", "карьеры перевалки",
     "самосвалы грунт", "отвалы МО", "утилизация грунта",
     "прием асфальта", "прием строительного мусора",
+    "приемка грунта", "приемка боя", "приемка строймусора", "отвалы и полигоны",
+    "ОССиГ Москва МО", "пункты приема ОССиГ", "КПСО", "КПО строительные отходы",
+    "стройотходы Москва", "строй мусор", "грунт бой вторичка", "нерудка отвалы",
+    "асфальтовый лом", "асфальтный скол", "асфальтогранулят", "фрезеровка асфальта",
+    "бетон кирпич бой", "лом ЖБИ", "прием вторсырья", "переработка строительного боя",
+    "площадки приема", "площадки утилизации", "прием инертных отходов",
+    "прием минеральных отходов", "прием чистого грунта", "прием суглинка",
+    "прием пескогрунта", "диспетчеры отвалов", "отвалы МСК", "нерудка бой",
+    "самосвалы отвалы грунт", "стройка грунт бой", "сдача грунта",
+    "прием грунта круглосуточно", "прием асфальтовой крошки", "прием строительного лома",
+    "отходы строительства и сноса", "объекты приема грунта", "приемные пункты",
 )
 DUMP_LOCAL_AREAS = ("ЮВАО", "Люберцы", "Островцы", "Жуковский", "Раменское",
     "Лыткарино", "Котельники", "Дзержинский", "Томилино", "Красково",
@@ -131,7 +142,8 @@ DUMP_SEARCH_QUERIES = (
     "прием асфальта Люберцы", "прием грунта Томилино", "прием бетона Жуковский",
     "прием грунта Софьино", "отвалы Бронницы", "переработка строительных отходов ЮВАО",
 ) + tuple(f"{topic} {area}" for area in DUMP_LOCAL_AREAS
-          for topic in ("прием грунта", "отвал", "прием строительного мусора", "прием асфальтного боя", "прием бетона"))
+          for topic in ("прием грунта", "отвал", "прием строительного мусора", "прием асфальтного боя", "прием бетона",
+                        "приемка грунта", "пункт приема ОССиГ", "переработка боя", "прием асфальтного скола", "полигон"))
 discovery_lock = asyncio.Lock()
 dump_inflight = set()
 monitor.db.execute("""CREATE TABLE IF NOT EXISTS dump_sites (
@@ -1931,9 +1943,18 @@ def direct_contact(text, source_username=None):
 DUMP_MATERIALS = {
     "Грунт": r"\b(?:грунт\w*|земл[яюеи]\b|суглин\w*|глин[аыуеой]\b|пескогрунт\w*)",
     "Строительный мусор": r"\b(?:строительн\w*\s+(?:мусор\w*|отход\w*)|строймусор\w*|стро[йи][\s-]*отход\w*|мусор\w*|отход\w*)",
-    "Асфальтный бой": r"\b(?:асфальт\w*|асфальтобо\w*|асфальтн\w*\s+скол\w*)",
+    "Асфальтный бой": r"\b(?:асфальт\w*|асфальтобо\w*|асфальтн\w*\s+скол\w*|фрезерат\w*)",
+    "Строительный бой / ОССиГ (вид уточнить)": r"\b(?:бой\b|боя\b|оссиг\b|осс\b|стройлом\w*|строительн\w*\s+лом\w*|инертн\w*\s+отход\w*)",
     "Бетонный / кирпичный бой": r"\b(?:бетон\w*|железобетон\w*|кирпич\w*|жби|бой\s+бетона|бой\s+кирпича)\b",
 }
+DUMP_RECEIVE_STRONG = re.compile(
+    r"\b(?:принима[еюя]\w*|примем|приму|берем|беру|возьмем|возьму|закупаем|куплю|покупаем)\b.{0,90}\b(?:грунт\w*|глин\w*|суглин\w*|пескогрунт\w*|бой\b|боя\b|бетон\w*|кирпич\w*|мусор\w*|отход\w*|асфальт\w*|оссиг\b|фрезерат\w*)"
+    r"|\b(?:прием|приемка|приемный\s+пункт|пункт\s+приема|площадка\s+приема)\s+(?:грунт\w*|глин\w*|суглин\w*|пескогрунт\w*|бой\b|боя\b|бетон\w*|кирпич\w*|мусор\w*|отход\w*|асфальт\w*|оссиг\b|строительн\w*)"
+    r"|\b(?:отвал\w*|полигон\w*|площадк\w*)\s*(?:открыт\w*|работает|работаем|24/7|круглосуточно)"
+    r"|\b(?:грунт\w*|бой\b|боя\b|бетон\w*|кирпич\w*|асфальт\w*|мусор\w*)\s+(?:принимаем|принимается|примем|приму|берем)\b",
+    re.I | re.S,
+)
+DUMP_QUESTION = re.compile(r"(?:\?|^|\n)\s*(?:где|куда|кто|подскажите|посоветуйте|ищу|ищем|нужен|нужна)\b.{0,75}\b(?:отвал\w*|полигон\w*|приемк\w*|принима\w*|примет|сдать|вывезти)\b", re.I)
 DUMP_ACCEPT = re.compile(r"\b(?:принима[еюя]\w*|прием\w*|принимается|примем|приму|принять|принимает)\b|\b(?:отвал\w*|полигон\w*|площадк\w*\s+(?:приема|утилизац\w*|переработк\w*))\b", re.I)
 DUMP_REQUEST = re.compile(r"\b(?:ищ\w*|нуж\w*|треб\w*|подскаж\w*|посовет\w*|где|куда|кто)\s*.{0,55}\b(?:отвал\w*|полигон\w*|прием\w*|приня\w*|принима\w*|сдат\w*|вывез\w*|скинут\w*|слит\w*)\b|\b(?:вывозим|вывезем|вывожу|вывезу|продам|продаем|продаю|доставим|отдам|отдаем)\b", re.I | re.S)
 DUMP_CLOSED = re.compile(r"\b(?:не\s+принима\w*|прием\s+(?:закрыт\w*|остановлен\w*|приостановлен\w*)|отвал\s+закрыт\w*|полигон\s+закрыт\w*|нелегальн\w*|без\s+(?:документ\w*|разрешени\w*|лицензи\w*)|несанкционированн\w*)\b", re.I)
@@ -1961,15 +1982,28 @@ def matching_source_title(title):
 def classify_dump(text):
     lower = normalize_text(text)
     materials = [name for name, pattern in DUMP_MATERIALS.items() if re.search(pattern, lower, re.I)]
-    if not materials or not DUMP_ACCEPT.search(lower) or DUMP_REQUEST.search(lower) or DUMP_CLOSED.search(lower):
+    strong = bool(DUMP_RECEIVE_STRONG.search(lower))
+    if not materials:
         return None
-    if not DUMP_OFFER.search(lower) and not re.search(r"\b(?:отвал\w*|полигон\w*|площадк\w*)\b", lower):
+    if DUMP_CLOSED.search(lower):
+        return None
+    if DUMP_QUESTION.search(lower):
+        return None
+    if not strong and (not DUMP_ACCEPT.search(lower) or DUMP_REQUEST.search(lower)):
+        return None
+    if not strong and not DUMP_OFFER.search(lower) and not re.search(r"\b(?:отвал\w*|полигон\w*|площадк\w*)\b", lower):
         return None
     if OUTSIDE.search(lower):
         return None
     location = list(dict.fromkeys(find_pattern_labels(lower, LOCAL_GEO_PATTERNS) + find_pattern_labels(lower, DUMP_EXTRA_GEO)))
     if not location:
-        return None
+        # General Moscow/MO offers are potential locations only, not verified local sites.
+        # Exclude named distant districts/towns; do not assume the source title is the site address.
+        if not strong or not re.search(r"\b(?:москва|москве|мск|мо|подмосков\w*|московск\w*\s+област\w*)\b", lower):
+            return None
+        if re.search(r"\b(?:зеленоград\w*|химк\w*|солнечногор\w*|истрин\w*|истра|одинцов\w*|красногор\w*|дмитров\w*|лобн\w*|долгопруд\w*|клин\w*|пушкин\w*|королев\w*|мытищ\w*|щелков\w*|ногин\w*|электростал\w*|подольск\w*|чехов\w*|серпухов\w*|домодедов\w*|наро[- ]фомин\w*|красн\w*\s+пахр\w*)\b", lower):
+            return None
+        location = ["Москва / МО — точный район не указан, уточнить ЮВАО"]
     return materials, location
 
 
@@ -1982,6 +2016,7 @@ async def notify_dump(event, text, chat_name, chat_username, username, original_
     result = classify_dump(text)
     if not result:
         return False
+    print(f"DUMP_MATCH source={event.chat_id}", flush=True)
     materials, location = result
     source_id = str(event.chat_id)
     link = f"https://t.me/{chat_username}/{event.id}" if chat_username else (
@@ -3011,9 +3046,12 @@ async def main():
         "otvaly_svalki": "Отвалы свалки полигоны",
         "karrery": "Карьеры перевалки",
         "msk_regionstroy": "PROFсоюз MSK — стройка и прием грунта",
+        "Goryachie_Zakazy": "Горячие заказы МСК МО — грунт и стройматериалы",
+        "priemgrunta": "Прием грунта Москва МО",
     }.items():
         if not source_paid(name, title):
             monitor.add_candidate(name, title, "public catalog regional")
+    review_source("samosval2", "Москва / Самосвалы / Грунт / Бой", "approval", "В описании группы требуется обратиться к администратору")
     for name in sorted(PRIORITY_SOURCE_USERNAMES):
         monitor.add_candidate(name, name, "existing base")
     for name in APPROVED_JOIN_BATCH:
