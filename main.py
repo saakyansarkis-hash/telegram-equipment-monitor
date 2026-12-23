@@ -109,7 +109,21 @@ REGIONAL_QUERIES = tuple(
     f"{topic} {city}" for topic in LOCAL_SOURCE_TOPICS
     for city in REGIONAL_CITIES + MOSCOW_DISTRICTS
 )
+DUMP_SEARCH_QUERIES = (
+    "прием грунта Люберцы", "отвалы Островцы", "прием грунта Жуковский",
+    "отвалы Раменское", "прием строительного мусора ЮВАО",
+    "прием асфальтного боя Москва", "прием грунта Лыткарино",
+    "прием грунта Котельники", "отвалы Москва МО", "полигоны строительные отходы МО",
+    "прием асфальта Люберцы", "прием грунта Томилино", "прием бетона Жуковский",
+    "прием грунта Софьино", "отвалы Бронницы", "переработка строительных отходов ЮВАО",
+)
 discovery_lock = asyncio.Lock()
+dump_inflight = set()
+monitor.db.execute("""CREATE TABLE IF NOT EXISTS dump_sites (
+    key TEXT PRIMARY KEY, stamp REAL NOT NULL, materials TEXT NOT NULL,
+    location TEXT NOT NULL, contact TEXT NOT NULL, link TEXT NOT NULL, notice TEXT NOT NULL
+)""")
+monitor.db.commit()
 inflight_leads = set()
 
 
@@ -1646,6 +1660,7 @@ ALL_STREAM_MENU = (
     "🚛 Самосвал • 🚜 Экскаватор-погрузчик • Мини-погрузчик • Каток\n"
     "❄️ Уборка, погрузка и вывоз снега • Земляные и дорожные работы\n\n"
     "📋 Все заявки — последние 15 за 7 дней.\n"
+    "♻️ Отвалы и приём — отдельные уведомления о площадках в ЮВАО и ближнем МО.\n"
     "📡 Группы — подключённые источники.\n"
     "🔍 Найти группы — поиск новых источников.\n"
     "📊 Статистика — результаты мониторинга.\n"
@@ -1655,6 +1670,7 @@ ALL_STREAM_MENU = (
 )
 MENU_ALIASES = {
     "📋 Все заявки": "/all",
+    "♻️ Отвалы и приём": "/dumps",
     "📡 Группы": "/active",
     "🔍 Найти группы": "/discover",
     "📊 Статистика": "/stats",
@@ -1674,6 +1690,7 @@ def send_bot_part(message, menu=False):
         "disable_web_page_preview": "true",
         **({"reply_markup": json.dumps({"keyboard": [
             [{"text": "📋 Все заявки"}],
+            [{"text": "♻️ Отвалы и приём"}],
             [{"text": "📡 Группы"}, {"text": "🔍 Найти группы"}],
             [{"text": "🔐 Требуется проверка"}, {"text": "🚫 Платные источники"}],
             [{"text": "📊 Статистика"}, {"text": "⚙️ Настройки"}],
@@ -1895,6 +1912,91 @@ def direct_contact(text, source_username=None):
     return None
 
 
+# Disposal/recycling facilities are a distinct feed, not transport orders.
+DUMP_MATERIALS = {
+    "Грунт": r"\b(?:грунт\w*|земл[яюеи]\b|суглин\w*|глин[аыуеой]\b|пескогрунт\w*)",
+    "Строительный мусор": r"\b(?:строительн\w*\s+(?:мусор\w*|отход\w*)|строймусор\w*|стро[йи][\s-]*отход\w*|мусор\w*|отход\w*)",
+    "Асфальтный бой": r"\b(?:асфальт\w*|асфальтобо\w*|асфальтн\w*\s+скол\w*)",
+    "Бетонный / кирпичный бой": r"\b(?:бетон\w*|железобетон\w*|кирпич\w*|жби|бой\s+бетона|бой\s+кирпича)\b",
+}
+DUMP_ACCEPT = re.compile(r"\b(?:принима[еюя]\w*|прием\w*|принимается|примем|приму|принять|принимает)\b|\b(?:отвал\w*|полигон\w*|площадк\w*\s+(?:приема|утилизац\w*|переработк\w*))\b", re.I)
+DUMP_REQUEST = re.compile(r"\b(?:ищ\w*|нуж\w*|треб\w*|подскаж\w*|посовет\w*|где|куда|кто)\s*.{0,55}\b(?:отвал\w*|полигон\w*|прием\w*|приня\w*|принима\w*|сдат\w*|вывез\w*|скинут\w*|слит\w*)\b|\b(?:вывозим|вывезем|вывожу|вывезу|продам|продаем|продаю|доставим|отдам|отдаем)\b", re.I | re.S)
+DUMP_CLOSED = re.compile(r"\b(?:не\s+принима\w*|прием\s+(?:закрыт\w*|остановлен\w*|приостановлен\w*)|отвал\s+закрыт\w*|полигон\s+закрыт\w*|нелегальн\w*|без\s+(?:документ\w*|разрешени\w*|лицензи\w*)|несанкционированн\w*)\b", re.I)
+DUMP_OFFER = re.compile(r"\b(?:принима[еюя]\w*|примем|приму)\b|\bприем\s+(?:грунт\w*|строительн\w*|мусор\w*|отход\w*|асфальт\w*|бетон\w*|боя\b)|\b(?:отвал\w*|полигон\w*)\s*(?:открыт\w*|работает|работаем|круглосуточно|24/7|[:—-])", re.I)
+DUMP_EXTRA_GEO = {
+    "Жуковский": [r"\bжуковск(?:ий|ом|ого|ому)\b"],
+    "Дзержинский": [r"\bдзержинск(?:ий|ом|ого|ому)\b"],
+    "Островцы": [r"\b(?:островц|остравц)\w*\b"],
+    "Михнево (Люберцы)": [r"\bмихнев\w*\b.{0,45}\bлюберц\w*\b"],
+    "Молоково": [r"\bмолоков\w*\b"],
+}
+DUMP_SOURCE = re.compile(r"\b(?:отвал\w*|полигон\w*|стро[йи][\s-]*мусор\w*|асфальтобо\w*|утилизац\w*|переработк\w*|прием\w*\s+(?:грунт\w*|отход\w*|асфальт\w*|бетон\w*|мусор\w*))\b", re.I)
+
+
+def matching_source_title(title):
+    return bool(SOURCE_NAME.search(title or "") or DUMP_SOURCE.search(normalize_text(title)))
+
+
+def classify_dump(text):
+    lower = normalize_text(text)
+    materials = [name for name, pattern in DUMP_MATERIALS.items() if re.search(pattern, lower, re.I)]
+    if not materials or not DUMP_ACCEPT.search(lower) or DUMP_REQUEST.search(lower) or DUMP_CLOSED.search(lower):
+        return None
+    if not DUMP_OFFER.search(lower) and not re.search(r"\b(?:отвал\w*|полигон\w*|площадк\w*)\b", lower):
+        return None
+    if OUTSIDE.search(lower):
+        return None
+    location = list(dict.fromkeys(find_pattern_labels(lower, LOCAL_GEO_PATTERNS) + find_pattern_labels(lower, DUMP_EXTRA_GEO)))
+    if not location:
+        return None
+    return materials, location
+
+
+def dump_history_text():
+    rows = monitor.db.execute("SELECT notice FROM dump_sites ORDER BY stamp DESC LIMIT 10").fetchall()
+    return "♻️ ОТВАЛЫ / ПРИЁМ — последние 10 объявлений\n\n" + ("\n\n──────────\n\n".join(r["notice"] for r in rows) or "Пока нет подходящих объявлений. Поиск работает автоматически.")
+
+
+async def notify_dump(event, text, chat_name, chat_username, username, original_person, phone, explicit_contact):
+    result = classify_dump(text)
+    if not result:
+        return False
+    materials, location = result
+    source_id = str(event.chat_id)
+    link = f"https://t.me/{chat_username}/{event.id}" if chat_username else (
+        f"https://t.me/c/{source_id[4:]}/{event.id}" if source_id.startswith("-100") else "")
+    contact = phone or explicit_contact or ("@" + username if original_person and username else "")
+    if not contact and not (original_person and link):
+        return True
+    key = "dump:" + make_lead_key(text, phone or explicit_contact or "")
+    old = monitor.db.execute("SELECT 1 FROM dump_sites WHERE key=? AND stamp>?", (key, time.time()-86400)).fetchone()
+    if old or key in dump_inflight:
+        return True
+    dump_inflight.add(key)
+    try:
+        # Keep the original conditions verbatim rather than mistaking a transport rate for disposal price.
+        rate = re.search(r"(?:\bбесплатно\b|\bбез\s+оплат\w*\b|\b\d[\d ]{0,8}\s*(?:₽|руб\.?|р\.)\s*(?:[/]\s*(?:м[³3]|т\b|тонн\w*|машин\w*|рейс\w*)|за\s+(?:м[³3]|тонн\w*|машин\w*|рейс\w*))?)", text, re.I)
+        notice = (
+            "♻️ ОТВАЛ / ПЛОЩАДКА ПРИЁМА\n"
+            f"📍 Район: {', '.join(location)}\n"
+            f"🧱 Материалы: {', '.join(materials)}\n"
+            f"💰 Указанная цена/условие: {rate.group(0) if rate else 'уточнить у площадки'}\n"
+            f"📞 Контакт: {contact or 'ответить автору в исходной группе'}\n"
+            f"📢 Источник: {chat_name}\n"
+            "⚠️ Право на приём этого вида отходов и документы не проверены. Уточнить до рейса.\n\n"
+            f"📝 Объявление:\n{text[:2400]}\n"
+            + (f"\n🔗 {link}" if link else "")
+        )
+        if await asyncio.to_thread(send_to_bot, notice):
+            with monitor.db:
+                monitor.db.execute("INSERT OR REPLACE INTO dump_sites VALUES(?,?,?,?,?,?,?)",
+                    (key, time.time(), ", ".join(materials), ", ".join(location), contact, link, notice))
+            print(f"DUMP_SENT source={source_id}", flush=True)
+        return True
+    finally:
+        dump_inflight.discard(key)
+
+
 def paid_gate(text, markup):
     chunks = [text or ""]
     for row in getattr(markup, "rows", []) or []:
@@ -1993,7 +2095,7 @@ async def expand_public_sources():
                 title = getattr(entity, "title", "") or title
                 if not getattr(entity, "username", None) or not (
                     getattr(entity, "megagroup", False) or getattr(entity, "broadcast", False)
-                ) or not SOURCE_NAME.search(title):
+                ) or not matching_source_title(title):
                     review_source(name, title, "excluded", "Нет подходящей публичной группы")
                     continue
                 if source_paid(name, title):
@@ -2042,11 +2144,15 @@ async def discover_public_sources():
         index = int(monitor.setting("discover_index", "0"))
         # Alternate established queries with regional terms to avoid delaying winter searches.
         regional_index = int(monitor.setting("regional_discover_index", "0"))
-        if index % 2:
+        if index % 3 == 2:
+            dump_index = int(monitor.setting("dump_discover_index", "0"))
+            query = DUMP_SEARCH_QUERIES[dump_index % len(DUMP_SEARCH_QUERIES)]
+            monitor.set_setting("dump_discover_index", dump_index + 1)
+        elif index % 3 == 1:
             query = REGIONAL_QUERIES[regional_index % len(REGIONAL_QUERIES)]
             monitor.set_setting("regional_discover_index", regional_index + 1)
         else:
-            query = DISCOVERY_QUERIES[(index // 2) % len(DISCOVERY_QUERIES)]
+            query = DISCOVERY_QUERIES[(index // 3) % len(DISCOVERY_QUERIES)]
         monitor.set_setting("discover_next", now + 1800)
         monitor.set_setting("discover_index", index + 1)
         try:
@@ -2055,7 +2161,7 @@ async def discover_public_sources():
             for chat in result.chats:
                 username = getattr(chat, "username", None)
                 title = getattr(chat, "title", "") or ""
-                if username and not source_paid(username, title) and SOURCE_NAME.search(title) and (getattr(chat, "megagroup", False) or getattr(chat, "broadcast", False)):
+                if username and not source_paid(username, title) and matching_source_title(title) and (getattr(chat, "megagroup", False) or getattr(chat, "broadcast", False)):
                     found += int(monitor.add_candidate(username, title, "Telegram public search"))
                     if getattr(chat, "join_request", False) and not excluded_source(username):
                         review_source(username, title, "approval", "Требуется одобрение администратора")
@@ -2103,6 +2209,8 @@ async def winter_command(text):
         page = min(1000, max(1, int(parts[1]))) if len(parts) == 2 and parts[1].isdigit() and len(parts[1]) <= 4 else 1
         response = pending_candidates(page) if command == "/groups" else (review_text(page) if command == "/verify" else monitor.active_text(page))
         await asyncio.to_thread(send_to_bot, response)
+    elif command == "/dumps":
+        await asyncio.to_thread(send_to_bot, dump_history_text())
     elif command == "/paid":
         rows = monitor.db.execute("SELECT title,username FROM source_review WHERE kind='paid' ORDER BY stamp DESC LIMIT 25").fetchall()
         response = "🚫 Исключённые платные источники:\n" + ("\n".join(f"• {row['title']} — https://t.me/{row['username']}" for row in rows) or "Пока нет подтверждённых платных каналов.")
@@ -2252,8 +2360,7 @@ async def handler(event):
         monitor.count(source_id, "received")
         tags = winter_tags(text_lower)
         winter = winter_priority(text_lower)
-        if tags and winter is None:
-            return
+        # Dump offers must be handled before the equipment advertisement filter.
 
         # ----------------------------------------------------
         # ИСТОЧНИК
@@ -2317,6 +2424,11 @@ async def handler(event):
 
         if username and username.lower() == "spec_clients_bot":
             print("REJECT: собственный бот", flush=True)
+            return
+
+        if await notify_dump(event, text, chat_name, chat_username, username, original_person, direct_phone, explicit_contact):
+            return
+        if tags and winter is None:
             return
 
         # ----------------------------------------------------
@@ -2778,7 +2890,7 @@ async def join_approved_public_batch():
             title = getattr(entity, "title", "") or ""
             if not getattr(entity, "username", None) or not (
                 getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False)
-            ) or not SOURCE_NAME.search(title):
+            ) or not matching_source_title(title):
                 report["skipped"].append(name)
                 print(f"JOIN_SKIPPED @{name}: not a matching public source", flush=True)
                 continue
@@ -2981,6 +3093,7 @@ async def main():
         f"ошибок {len(join_report['failed'])}, "
         f"отложено {len(join_report['skipped'])}\n\n"
         "📬 Единая лента: все подходящие заявки приходят автоматически, без выбора техники.\n"
+        "♻️ Отдельные уведомления об отвалах и площадках приёма в ЮВАО и ближнем МО; /dumps — история.\n"
         "📌 Точные 7–10, потенциальные зимние 5–6.\n"
         "🚫 Реклама, вакансии, новости и отчёты блокируются. Целевые зимние субподряды разрешены.\n"
         "🚫 Заявки на чужую технику блокируются.\n\n"
