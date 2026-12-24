@@ -2347,6 +2347,8 @@ async def crm_bot_loop():
             try:
                 if ads and await ads.group_command(message):
                     continue
+                if account_ads and (await account_ads.link_command(message) or await account_ads.revoke_command(message)):
+                    continue
                 if str(chat.get("id")) != str(bot_chat_id):
                     continue
                 if account_ads and await account_ads.handle(message):
