@@ -107,7 +107,17 @@ REGIONAL_CITIES = (
 )
 MOSCOW_DISTRICTS = ("ЮВАО", "ВАО", "ЮАО", "ЮЗАО", "НАО", "ТиНАО",
                     "САО", "СВАО", "СЗАО", "ЗАО", "ЦАО", "Зеленоград")
-LOCAL_SOURCE_TOPICS = ("спецтехника", "самосвалы", "вывоз снега", "строительные заказы")
+# Search local work requests first while keeping the existing rate and cooldown.
+LOCAL_LEAD_QUERIES = (
+    "асфальтирование Москва МО", "благоустройство подряды Москва",
+    "дорожные работы подряды МО", "ямочный ремонт Москва",
+    "строительные заказы Люберцы", "спецтехника заявки ЮВАО",
+    "самосвалы работа Люберцы", "благоустройство Раменское",
+    "экскаватор погрузчик Котельники", "вывоз снега Люберцы",
+    "мини погрузчик ЮВАО", "каток аренда Москва МО",
+    "подряды Жуковский", "дорожные работы Подмосковье",
+)
+LOCAL_SOURCE_TOPICS = ("спецтехника", "самосвалы", "вывоз снега", "строительные заказы", "благоустройство", "асфальтирование", "дорожные работы")
 REGIONAL_QUERIES = tuple(
     f"{topic} {city}" for topic in LOCAL_SOURCE_TOPICS
     for city in REGIONAL_CITIES + MOSCOW_DISTRICTS
@@ -2245,7 +2255,12 @@ async def discover_public_sources():
             query = DUMP_SEARCH_QUERIES[dump_index % len(DUMP_SEARCH_QUERIES)]
             monitor.set_setting("dump_discover_index", dump_index + 1)
         elif index % 4 == 1:
-            query = REGIONAL_QUERIES[regional_index % len(REGIONAL_QUERIES)]
+            if regional_index % 2 == 0:
+                local_index=int(monitor.setting("local_lead_index","0"))
+                query=LOCAL_LEAD_QUERIES[local_index % len(LOCAL_LEAD_QUERIES)]
+                monitor.set_setting("local_lead_index",local_index+1)
+            else:
+                query=REGIONAL_QUERIES[(regional_index//2) % len(REGIONAL_QUERIES)]
             monitor.set_setting("regional_discover_index", regional_index + 1)
         else:
             query = DISCOVERY_QUERIES[(index // 4) % len(DISCOVERY_QUERIES)]
@@ -3192,6 +3207,27 @@ async def main():
         "rabotavmsk777": "Стройки Москвы и МО",
     }.items():
         monitor.add_candidate(name, title, "public directory")
+
+    # Publicly listed new candidates, not claimed as joined or permission-verified.
+    # https://tgden.com/ru/chat/spectexnika_zakazi
+    # https://chatcrawler.app/v/stroyka_moskva1
+    # https://t.me/msk_orders_1
+    # https://chatcrawler.app/v/GuRuAs09
+    # https://telegram.menu/%40MetraStroi
+    # https://chatcrawler.app/v/stroitelMSKMO
+    # https://tgden.com/ru/chat/nedvizhimostt
+    for name,title in {
+        "spectexnika_zakazi": "Срочные заказы на спецтехнику МСК/МО Диспетчер24",
+        "stroyka_moskva1": "Стройка | Асфальт | Брусчатка | Бордюр | Москва",
+        "msk_orders_1": "Заказы для строителей — Москва и МО",
+        "guruas09": "Строительство Москва и МО. Объекты, подряды, рабочие",
+        "metrastroi": "Строительство Москва и МО",
+        "stroitelmskmo": "Стройки Москвы и МО — объекты, подряды",
+        "nedvizhimostt": "Запад Самосвал МО МСК",
+        "stroysnab_moskva": "Стройка, заказы, Москва",
+    }.items():
+        if not source_paid(name,title):
+            monitor.add_candidate(name,title,"public catalog regional")
 
     # Даём Telegram немного времени обновить список диалогов после вступления.
     if join_report["joined"]:
