@@ -2386,9 +2386,9 @@ async def crm_bot_loop():
                     data=callback.get("data") or ""
                     if (tenders and cb_chat.get("type")=="private" and str(cb_chat.get("id"))==str(bot_chat_id)
                             and str((callback.get("from") or {}).get("id"))==str(bot_chat_id)
-                            and re.fullmatch(r"tender:\d{1,5}",data) and isinstance(msg.get("message_id"),int)):
+                            and re.fullmatch(r"(?:tender:\d{1,5}|tdoc:[0-9a-f]{20}:\d{1,5}|(?:tdp|tan):[0-9a-f]{16}:\d{1,3}|tconnect|tcheck)",data) and isinstance(msg.get("message_id"),int)):
                         await asyncio.to_thread(tender_bot_api,"answerCallbackQuery",{"callback_query_id":callback["id"]})
-                        await tenders.show_catalog(int(data.split(":")[1]),msg["message_id"])
+                        await tenders.callback(data,msg["message_id"])
                 except Exception as error:
                     print("TENDER VIEW ERROR:",type(error).__name__,flush=True)
                 continue
