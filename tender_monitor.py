@@ -5,6 +5,9 @@ import json
 import re
 import sqlite3
 import time
+import secrets
+from pathlib import Path
+from tender_documents import Credentials, get_docs, item_key, analyze_file
 import urllib.parse
 import urllib.request
 from decimal import Decimal, InvalidOperation
@@ -144,6 +147,9 @@ class TenderMonitor:
         self.db=sqlite3.connect(path)
         self.reply=reply
         self.view=view
+        self.credentials=Credentials(Path(path).with_name('gentender.token'))
+        self.doc_sessions={}
+        self.doc_lock=asyncio.Lock()
         self.lock=asyncio.Lock()
         self.task=None
         self.db.execute("CREATE TABLE IF NOT EXISTS tender_items (id TEXT PRIMARY KEY, payload TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0)")
@@ -207,9 +213,124 @@ class TenderMonitor:
                 buttons.append({"text":"Вперёд ▶️","callback_data":f"tender:{page+1}"})
             keyboard=[buttons] if buttons else []
             keyboard.append([{"text":"🔄 Показать каталог","callback_data":f"tender:{page}"}])
+            for i,item in enumerate(self.catalog()[(page-1)*2:page*2],1):
+                keyboard.append([{"text":f"📂 Документы тендера {i}","callback_data":f"tdoc:{item_key(item)}:{page}"}])
+            keyboard.append([{"text":"🔑 Подключить документы ЕИС","callback_data":"tconnect"}])
             await asyncio.to_thread(self.view,body,keyboard,message_id)
         else:
             await self.say(body+f"\nСтраницы: /tenders {max(1,page-1)} | /tenders {min(total,page+1)}")
+
+    async def doc_view(self,body,keyboard,message_id=None):
+        if self.view:
+            await asyncio.to_thread(self.view,body,keyboard,message_id)
+        else:
+            await self.say(body)
+
+    async def connect_docs(self,message_id=None,check=False):
+        if self.doc_lock.locked():
+            return
+        async with self.doc_lock:
+            try:
+                if check:
+                    status=await asyncio.to_thread(self.credentials.check)
+                    labels={"ok":"✅ Документы ЕИС подключены. Открой /tenders и выбери закупку.","pending":"Авторизация ещё не подтверждена. Открой ссылку и нажми «Разрешить», затем проверь снова.","wait":"Повтори проверку не раньше чем через 5 секунд.","expired":"Ссылка истекла. Начни подключение заново.","denied":"Доступ не разрешён. Подключение прекращено."}
+                    await self.doc_view(labels[status],[[{"text":"🔄 Проверить доступ","callback_data":"tcheck"}],[{"text":"🏆 Каталог","callback_data":"tender:1"}]],message_id)
+                else:
+                    link=await asyncio.to_thread(self.credentials.start)
+                    await self.doc_view("Для скачивания документов ЕИС GenTender требует бесплатную авторизацию. Открой ссылку, войди или зарегистрируйся и разреши доступ. Затем вернись сюда и нажми «Проверить доступ». Ссылка действует 10 минут. Покупать заявки и платный анализ не нужно.",
+                        [[{"text":"🔑 Разрешить доступ","url":link}],[{"text":"✅ Проверить доступ","callback_data":"tcheck"}],[{"text":"🏆 Каталог","callback_data":"tender:1"}]],message_id)
+            except Exception as error:
+                await self.say("Подключение документов не завершено: "+type(error).__name__+". Повтори по /tender_connect. Не присылай ключи в чат.")
+
+    async def show_docs(self,key,page=1,message_id=None):
+        item=next((x for x in self.catalog() if item_key(x)==key or x["id"]==key),None)
+        back=[[{"text":"◀️ Каталог","callback_data":f"tender:{page}"}]]
+        if not item:
+            await self.doc_view("Закупки больше нет в актуальном каталоге. Проверь её на ЕИС.",back,message_id)
+            return
+        if self.doc_lock.locked():
+            await self.say("Документы уже загружаются.")
+            return
+        async with self.doc_lock:
+            try:
+                docs=await asyncio.to_thread(get_docs,item,self.credentials.token())
+            except PermissionError:
+                await self.doc_view("Для документов этой закупки нужно один раз подключить бесплатный доступ GenTender.",[[{"text":"🔑 Подключить документы ЕИС","callback_data":"tconnect"}]]+back,message_id)
+                return
+            except Exception as error:
+                code=getattr(error,"code",None)
+                buttons=([[{"text":"🔑 Подключить заново","callback_data":"tconnect"}]] if code==401 else [])
+                await self.doc_view("Документы пока недоступны: "+(str(code) if code else type(error).__name__)+". Проверь закупку по официальной ссылке:\n"+EIS+"?"+urllib.parse.urlencode({"searchString":item["id"]}) ,buttons+back,message_id)
+                return
+            if not docs:
+                await self.doc_view("Источник не вернул действующие файлы. Это не означает, что смета отсутствует. Проверь карточку закупки:\n"+item["url"],back,message_id)
+                return
+            now=time.time()
+            self.doc_sessions={k:v for k,v in self.doc_sessions.items() if v[0]>now}
+            if len(self.doc_sessions)>50:
+                self.doc_sessions.clear()
+            sid=secrets.token_hex(8)
+            self.doc_sessions[sid]=(now+900,item,docs,page)
+            await self.docs_page(sid,0,message_id)
+
+    async def docs_page(self,sid,index,message_id=None):
+        session=self.doc_sessions.get(sid)
+        if not session or session[0]<time.time():
+            await self.doc_view("Список файлов устарел. Открой документы закупки заново.",[[{"text":"🏆 Каталог","callback_data":"tender:1"}]],message_id)
+            return
+        _,item,docs,page=session
+        index=max(0,min(index,(len(docs)-1)//5))
+        body=f"📂 Документы закупки {item['id']}\n{item['title']}\nНМЦК: {rub(item['price'])}\nФайлов: {len(docs)} · страница {index+1}/{(len(docs)+4)//5}\nСначала сметы и ведомости. Проверяй редакцию и полноту в ЕИС."
+        keyboard=[]
+        for i,d in enumerate(docs[index*5:index*5+5],index*5):
+            body+=f"\n{i+1}. {d['name']}"
+            keyboard.append([{"text":f"📥 Скачать файл {i+1}","url":d["url"]},{"text":f"🔎 Разобрать {i+1}","callback_data":f"tan:{sid}:{i}"}])
+        nav=[]
+        if index:
+            nav.append({"text":"◀️ Файлы","callback_data":f"tdp:{sid}:{index-1}"})
+        if (index+1)*5<len(docs):
+            nav.append({"text":"Файлы ▶️","callback_data":f"tdp:{sid}:{index+1}"})
+        if nav:
+            keyboard.append(nav)
+        keyboard.append([{"text":"◀️ Каталог","callback_data":f"tender:{page}"}])
+        await self.doc_view(body,keyboard,message_id)
+
+    async def analyze_doc(self,sid,index,message_id=None):
+        session=self.doc_sessions.get(sid)
+        if not session or session[0]<time.time() or not 0<=index<len(session[2]):
+            await self.say("Открой документы закупки заново.")
+            return
+        _,item,docs,page=session
+        if self.doc_lock.locked():
+            await self.say("Обработка уже выполняется.")
+            return
+        async with self.doc_lock:
+            try:
+                hits,total=await asyncio.to_thread(analyze_file,docs[index])
+                body=f"🔎 Предварительный разбор файла\n{docs[index]['name']}\nЗакупка: {item['id']}\nНМЦК: {rub(item['price'])}\n"
+                body+="\nНайденные строки (не подтверждённые объёмы):\n" if hits else "\nПодходящих строк не найдено. Возможно, файл содержит сканы или нестандартную таблицу.\n"
+                for loc,line in hits:
+                    body+=f"\n{loc}: {line[:160]}\n"
+                body+="\nПроверено до "+str(total)+" текстовых строк. Единицы, количества, повторы и итоговые строки нужно сверить вручную. Автоматически не суммирую и не рассчитываю срок без подтверждённых объёмов."
+            except Exception as error:
+                body="Не удалось разобрать файл: "+type(error).__name__+". Скачай оригинал. Поддерживаются XLSX, DOCX, CSV и текстовый PDF до 8 МБ; архивы, старые XLS и сканы не разбираются."
+            body+=f"\n\nРасчёт сценария:\n/tender_profit {item['id']} рабочие дни асфальт_т щебень_м3 песок_м3 дизель_л доп_расходы цена_договора\nДни, объёмы, налоги и прочие расходы вводятся по проверенной смете."
+            await self.doc_view(body,[[{"text":"◀️ Документы","callback_data":f"tdp:{sid}:{index//5}"}],[{"text":"🏆 Каталог","callback_data":f"tender:{page}"}]],message_id)
+
+    async def callback(self,data,message_id):
+        parts=data.split(":")
+        if data=="tconnect":
+            await self.connect_docs(message_id)
+        elif data=="tcheck":
+            await self.connect_docs(message_id,True)
+        elif parts[0]=="tender":
+            await self.show_catalog(int(parts[1]),message_id)
+        elif parts[0]=="tdoc":
+            await self.show_docs(parts[1],int(parts[2]),message_id)
+        elif parts[0]=="tdp":
+            await self.docs_page(parts[1],int(parts[2]),message_id)
+        elif parts[0]=="tan":
+            await self.analyze_doc(parts[1],int(parts[2]),message_id)
 
     async def run_scan(self,manual=False):
         if self.lock.locked():
@@ -251,6 +372,35 @@ class TenderMonitor:
             if len(text.split())>1 and text.split()[1].isdigit():
                 page=min(10000,int(text.split()[1]))
             await self.show_catalog(page)
+        elif cmd=="/tender_connect":
+            await self.connect_docs()
+        elif cmd=="/tender_disconnect":
+            if self.doc_lock.locked():
+                await self.say("Дождись завершения текущего запроса.")
+            else:
+                self.credentials.unlink()
+                self.doc_sessions.clear()
+                await self.say("Локальный ключ удалён. Для полного отзыва доступа также отключи агента в кабинете GenTender.")
+        elif cmd=="/tender_docs":
+            await self.show_docs(text.partition(" ")[2].strip())
+        elif cmd=="/tender_profit":
+            try:
+                parts=text.split()[1:]
+                if len(parts)!=9:
+                    raise ValueError()
+                item=next((x for x in self.catalog() if x["id"]==parts[0]),None)
+                if not item:
+                    raise ValueError()
+                amounts=[Decimal(v.replace(",",".")) for v in parts[1:]]
+                result=estimate(*amounts[:6])
+                extra,contract=amounts[6:]
+                if not extra.is_finite() or not contract.is_finite() or extra<0 or contract<=0 or contract>Decimal(item["price"]):
+                    raise ValueError()
+                cost=sum(result.values())+extra
+                await self.say("Предварительный сценарий (не официальная смета):\n"+"\n".join(f"{k}: {rub(v)}" for k,v in result.items())+
+                    f"\nДоп. расходы: {rub(extra)}\nСебестоимость по введённым данным: {rub(cost)}\nЦена договора: {rub(contract)}\nОстаток после указанных затрат: {rub(contract-cost)}\nБезубыточная цена по введённым затратам: {rub(cost)}\nРабочих: {amounts[0]} · дней работ: {amounts[1]}\nСрок введён вручную. Налоги, техника, логистика, обеспечение, резерв и прочие затраты должны быть включены в доп. расходы. Это сценарий, а не гарантия прибыли.")
+            except (ValueError,InvalidOperation):
+                await self.say("Формат: /tender_profit номер рабочие дни асфальт_т щебень_м3 песок_м3 дизель_л доп_расходы цена_договора\nЦена договора не выше НМЦК; число рабочих и дней целое.")
         elif cmd=="/tender_area":
             area=text.partition(" ")[2].strip()[:180]
             if not area:
