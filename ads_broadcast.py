@@ -98,13 +98,14 @@ class Ads:
 
     async def menu(self):
         keyboard = [
+            [{"text": "👤 Рассылка от моего имени"}],
             [{"text": self.NEW}],
             [{"text": self.GROUPS}, {"text": self.TEMPLATES}],
             [{"text": self.HISTORY}, {"text": self.CANCEL}],
             [{"text": "🏠 Меню"}],
         ]
         await self.api("sendMessage", chat_id=self.owner,
-            text="📢 Ручная рассылка SAK STROY\nСоздай объявление, выбери разрешённые группы и подтверди отправку. Без подтверждения ничего не публикуется.",
+            text="📢 Ручная рассылка SAK STROY\nВыбери отправку от своего Telegram-аккаунта или от бота. Без подтверждения ничего не публикуется.",
             reply_markup=json.dumps({"keyboard": keyboard, "resize_keyboard": True}, ensure_ascii=False))
 
     async def show_groups(self):
