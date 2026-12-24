@@ -99,4 +99,4 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.ads.identity_ok())
 
 # Include tender regression tests in existing production build test suite.
-from test_tender_monitor import TenderTests
+from test_tender_monitor import TenderTests, TenderDocumentTests

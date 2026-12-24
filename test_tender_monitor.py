@@ -80,3 +80,52 @@ class TenderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(view.call_args.args[2],123)
         finally:
             monitor.db.close()
+
+
+class TenderDocumentTests(unittest.TestCase):
+    def test_safe_urls(self):
+        from tender_documents import safe_url
+        self.assertIsNone(safe_url("https://gentender.ru.evil.test/file"))
+        self.assertIsNone(safe_url("http://gentender.ru/file"))
+        self.assertIsNone(safe_url(""))
+        self.assertEqual(safe_url("/api/eis/file/1?k=abc"),"https://gentender.ru/api/eis/file/1?k=abc")
+
+    def test_docs_filter(self):
+        from tender_documents import get_docs
+        result={"файлы":[
+            {"имя":"Техническое задание.docx","скачать":"/tz","редакция":"действующая"},
+            {"имя":"Локальная смета.xlsx","скачать":"/smeta","редакция":"действующая"},
+            {"имя":"Старая смета.xlsx","скачать":"/old","редакция":"архивная"},
+            {"имя":"Ссылка","скачать":"https://external.test/file"}]}
+        with patch("tender_documents.api",return_value=result):
+            files=get_docs({"law":"44","id":"0848300047126000587"},"gt_testtoken")
+        self.assertEqual([x["name"] for x in files],["Локальная смета.xlsx","Техническое задание.docx"])
+        with self.assertRaises(PermissionError):
+            get_docs({"law":"44","id":"0848300047126000587"})
+
+    def test_credential_pair(self):
+        import tempfile
+        from pathlib import Path
+        from tender_documents import Credentials
+        with tempfile.TemporaryDirectory() as d:
+            creds=Credentials(Path(d)/"token")
+            with patch("tender_documents.api",return_value={"ссылка_для_человека":"https://gentender.ru/connect/123","код_устройства":"secret"}):
+                self.assertEqual(creds.start(),"https://gentender.ru/connect/123")
+            with patch("tender_documents.api",return_value={"токен":"gt_exampletoken"}):
+                self.assertEqual(creds.check(),"ok")
+            self.assertEqual(creds.token(),"gt_exampletoken")
+            creds.unlink()
+            self.assertIsNone(creds.token())
+
+    def test_read_csv(self):
+        from tender_documents import text_lines, MATERIAL
+        rows=text_lines("смета.csv","Наименование;Ед.;Количество\nАсфальт;т;20\nЩебень;м3;30".encode("utf-8"))
+        self.assertEqual(len([s for _,s in rows if MATERIAL.search(s)]),2)
+
+    def test_read_xlsx(self):
+        import io,zipfile
+        from tender_documents import text_lines
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,"w") as z:
+            z.writestr("xl/worksheets/sheet1.xml",'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="A2" t="inlineStr"><is><t>Асфальт</t></is></c><c r="B2"><v>20</v></c></row></sheetData></worksheet>')
+        self.assertEqual(text_lines("смета.xlsx",buf.getvalue()),[("sheet1.xml: 2","A2=Асфальт | B2=20")])
