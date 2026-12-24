@@ -129,3 +129,36 @@ class TenderDocumentTests(unittest.TestCase):
         with zipfile.ZipFile(buf,"w") as z:
             z.writestr("xl/worksheets/sheet1.xml",'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="A2" t="inlineStr"><is><t>Асфальт</t></is></c><c r="B2"><v>20</v></c></row></sheetData></worksheet>')
         self.assertEqual(text_lines("смета.xlsx",buf.getvalue()),[("sheet1.xml: 2","A2=Асфальт | B2=20")])
+
+
+class DirectEISTests(unittest.TestCase):
+    def test_direct_and_fallback(self):
+        from tender_monitor import eis_link, eis_button
+        num="0848300047126000587"
+        url,direct=eis_link({"id":num,"law":"44","method":"Электронный аукцион"})
+        self.assertTrue(direct)
+        self.assertIn("/ea20/view/common-info.html?regNumber="+num,url)
+        for method,family in [("Запрос котировок в электронной форме","zk20"),("Открытый конкурс в электронной форме","ok20")]:
+            url,direct=eis_link({"id":num,"law":"44","method":method})
+            self.assertTrue(direct)
+            self.assertIn("/"+family+"/",url)
+        item={"id":num,"law":"44"}
+        with patch("tender_monitor.source_eis_card",return_value=None):
+            url,direct=eis_link(item,True)
+            self.assertFalse(direct)
+            self.assertIn("searchString="+num,url)
+            self.assertIn("поиск",eis_button(item,True)["text"])
+        self.assertTrue(eis_link({"id":"32616732645","law":"223"})[1])
+        self.assertIsNone(eis_button({"id":"pp-auction-1","law":"zmo"}))
+    def test_validated_source(self):
+        from tender_monitor import validate_eis_card,EISLinks,eis_link
+        num="0848300047126000587"
+        url="https://zakupki.gov.ru/epz/order/notice/zk20/view/common-info.html?regNumber="+num
+        self.assertEqual(validate_eis_card(url,num),url)
+        self.assertIsNone(validate_eis_card(url,"0000000000000000000"))
+        self.assertIsNone(validate_eis_card(url.replace("zakupki.gov.ru","evil.test"),num))
+        parser=EISLinks(num)
+        parser.feed('<a href="'+url+'">ЕИС</a>')
+        self.assertEqual(parser.links,[url])
+        with patch("tender_monitor.source_eis_card",return_value=url):
+            self.assertEqual(eis_link({"id":num,"law":"44"},True),(url,True))

@@ -6,6 +6,8 @@ import re
 import sqlite3
 import time
 import secrets
+from html.parser import HTMLParser
+from functools import lru_cache
 from pathlib import Path
 from tender_documents import Credentials, get_docs, item_key, analyze_file
 import urllib.parse
@@ -91,7 +93,9 @@ def normalize(row,now=None):
         return None
     return {"id":num,"title":title[:600],"region":region,"price":str(p),"law":law,
             "deadline":end.isoformat(),"customer":str(row.get("customer_name") or "")[:200],
-            "etp":str(row.get("etp_name") or "")[:100],"url":"https://gentender.ru/zakupka/"+num}
+            "etp":str(row.get("etp_name") or "")[:100],"url":"https://gentender.ru/zakupka/"+num,
+            "eis_url":validate_eis_card(row.get("eis_url") or row.get("official_url"),num),
+            "method":str(row.get("purchase_method") or row.get("method_name") or "")[:150]}
 
 def fetch_page(query,region,offset=0):
     params={"q":query,"region":region,"price_min":MIN_PRICE,"price_max":MAX_PRICE,"limit":100,"offset":offset}
@@ -126,9 +130,92 @@ def scan():
 def rub(value):
     return f"{Decimal(str(value)):,.0f}".replace(","," ")+" ₽"
 
+def eis_search(number,law):
+    return EIS+"?"+urllib.parse.urlencode({"searchString":number,"fz44":"on" if law=="44" else "off","fz223":"on" if law=="223" else "off"})
+
+def validate_eis_card(url,number):
+    if not isinstance(url,str) or len(url)>2500:
+        return None
+    try:
+        p=urllib.parse.urlsplit(urllib.parse.urljoin("https://zakupki.gov.ru/",url))
+        if p.scheme not in ("http","https") or p.netloc!="zakupki.gov.ru":
+            return None
+        if not re.fullmatch(r"/epz/order/notice/[A-Za-z0-9]+/(?:view/)?(?:common-info|commonInfo)\.html",p.path):
+            return None
+        if urllib.parse.parse_qs(p.query).get("regNumber")!=[number]:
+            return None
+        return "https://zakupki.gov.ru"+p.path+"?"+urllib.parse.urlencode({"regNumber":number})
+    except ValueError:
+        return None
+
+class EISLinks(HTMLParser):
+    def __init__(self,number):
+        super().__init__()
+        self.number=number
+        self.links=[]
+    def handle_starttag(self,tag,attrs):
+        if tag=="a":
+            href=dict(attrs).get("href","")
+            if href.startswith(("https://zakupki.gov.ru/","http://zakupki.gov.ru/","//zakupki.gov.ru/")):
+                link=validate_eis_card(href,self.number)
+                if link:
+                    self.links.append(link)
+
+@lru_cache(maxsize=256)
+def source_eis_card(number,slot):
+    # Only public pages from the existing provider; no credentials or private data.
+    try:
+        url="https://gentender.ru/zakupka/"+urllib.parse.quote(number,safe="")
+        req=urllib.request.Request(url,headers={"User-Agent":"SAK-STROY-tender-monitor/2.1"})
+        with urllib.request.urlopen(req,timeout=5) as response:
+            if urllib.parse.urlsplit(response.geturl()).netloc!="gentender.ru":
+                return None
+            raw=response.read(1500001)
+        if len(raw)>1500000:
+            return None
+        parser=EISLinks(number)
+        parser.feed(raw.decode("utf-8",errors="replace"))
+        return parser.links[0] if parser.links else None
+    except Exception:
+        return None
+
+def eis_link(item,lookup=False):
+    number=item["id"]
+    law=item["law"]
+    if law=="223" and re.fullmatch(r"\d{11}",number):
+        return "https://zakupki.gov.ru/epz/order/notice/notice223/common-info.html?regNumber="+number,True
+    if law!="44" or not re.fullmatch(r"\d{19}",number):
+        return None,False
+    explicit=validate_eis_card(item.get("eis_url"),number)
+    if explicit:
+        return explicit,True
+    method=str(item.get("method") or "").casefold()
+    family=None
+    if "электрон" in method:
+        if "аукцион" in method:
+            family="ea20"
+        elif "котиров" in method:
+            family="zk20"
+        elif "открыт" in method and "конкурс" in method:
+            family="ok20"
+    if family:
+        return f"https://zakupki.gov.ru/epz/order/notice/{family}/view/common-info.html?regNumber={number}",True
+    if lookup:
+        direct=source_eis_card(number,int(time.time()//3600))
+        if direct:
+            return direct,True
+    return eis_search(number,law),False
+
+def eis_button(item,lookup=False):
+    url,direct=eis_link(item,lookup)
+    if not url:
+        return None
+    return {"text":("🇷🇺 ЕИС № " if direct else "🔎 ЕИС: поиск № ")+item["id"],"url":url}
+
 def format_item(item):
     law={"44":"44-ФЗ","223":"223-ФЗ","zmo":"Малая закупка"}[item["law"]]
-    official=("\nЕИС: "+EIS+"?"+urllib.parse.urlencode({"searchString":item["id"],"fz44":"on","fz223":"on"})) if item["law"]!="zmo" else ""
+    url,direct=eis_link(item)
+    official=("\n"+("Карточка ЕИС: " if direct else "Поиск по номеру в ЕИС: ")+url) if url else ""
     return (f"🏆 {item['title']}\n💰 НМЦК: {rub(item['price'])}\n"
             f"📍 {item['region']} • {law}\n"
             f"⏰ Подача до: {dt.datetime.fromisoformat(item['deadline']).astimezone(MSK):%d.%m.%Y %H:%M} МСК (проверь на площадке)\n"
@@ -213,7 +300,11 @@ class TenderMonitor:
                 buttons.append({"text":"Вперёд ▶️","callback_data":f"tender:{page+1}"})
             keyboard=[buttons] if buttons else []
             keyboard.append([{"text":"🔄 Показать каталог","callback_data":f"tender:{page}"}])
-            for i,item in enumerate(self.catalog()[(page-1)*2:page*2],1):
+            shown=self.catalog()[(page-1)*2:page*2]
+            links=await asyncio.gather(*(asyncio.to_thread(eis_button,item,True) for item in shown))
+            for i,(item,link) in enumerate(zip(shown,links),1):
+                if link:
+                    keyboard.append([link])
                 keyboard.append([{"text":f"📂 Документы тендера {i}","callback_data":f"tdoc:{item_key(item)}:{page}"}])
             keyboard.append([{"text":"🔑 Подключить документы ЕИС","callback_data":"tconnect"}])
             await asyncio.to_thread(self.view,body,keyboard,message_id)
@@ -281,7 +372,8 @@ class TenderMonitor:
         _,item,docs,page=session
         index=max(0,min(index,(len(docs)-1)//5))
         body=f"📂 Документы закупки {item['id']}\n{item['title']}\nНМЦК: {rub(item['price'])}\nФайлов: {len(docs)} · страница {index+1}/{(len(docs)+4)//5}\nСначала сметы и ведомости. Проверяй редакцию и полноту в ЕИС."
-        keyboard=[]
+        link=await asyncio.to_thread(eis_button,item,True)
+        keyboard=[[link]] if link else []
         for i,d in enumerate(docs[index*5:index*5+5],index*5):
             body+=f"\n{i+1}. {d['name']}"
             keyboard.append([{"text":f"📥 Скачать файл {i+1}","url":d["url"]},{"text":f"🔎 Разобрать {i+1}","callback_data":f"tan:{sid}:{i}"}])
@@ -372,6 +464,15 @@ class TenderMonitor:
             if len(text.split())>1 and text.split()[1].isdigit():
                 page=min(10000,int(text.split()[1]))
             await self.show_catalog(page)
+        elif cmd=="/eis":
+            number=text.partition(" ")[2].strip()
+            if not re.fullmatch(r"(?:\d{19}|\d{11})",number):
+                await self.say("Формат: /eis номер закупки (11 или 19 цифр).")
+            else:
+                item=next((x for x in self.catalog() if x["id"]==number),{"id":number,"law":"44" if len(number)==19 else "223"})
+                link=await asyncio.to_thread(eis_button,item,True)
+                if link:
+                    await self.doc_view("Закупка № "+number+"\n"+("Прямая карточка ЕИС" if link["text"].startswith("🇷🇺") else "Прямая карточка не найдена. Открывается поиск ЕИС с уже введённым номером."),[[link]])
         elif cmd=="/tender_connect":
             await self.connect_docs()
         elif cmd=="/tender_disconnect":
