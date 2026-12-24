@@ -12,6 +12,7 @@ import urllib.request
 import urllib.error
 
 from ads_broadcast import Ads
+from account_ads import AccountAds
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
@@ -43,7 +44,7 @@ if not bot_token:
 if not bot_chat_id:
     raise RuntimeError("BOT_CHAT_ID не указан")
 
-client = TelegramClient(StringSession(session), api_id, api_hash)
+client = TelegramClient(StringSession(session), api_id, api_hash, flood_sleep_threshold=0)
 
 # Автовступление в публичные Telegram-группы из нашей базы.
 # Включено по умолчанию. Чтобы отключить: AUTO_JOIN_PRIORITY_SOURCES=0
@@ -2323,6 +2324,11 @@ async def crm_bot_loop():
     except Exception as error:
         print("ADS INIT ERROR:", type(error).__name__, flush=True)
         ads = None
+    try:
+        account_ads = AccountAds(bot_token, bot_chat_id, DATA_DIR / "account_ads.sqlite3", send_to_bot, client)
+    except Exception as error:
+        print("ACCOUNT ADS INIT ERROR:", type(error).__name__, flush=True)
+        account_ads = None
     offset = None
 
     while True:
@@ -2343,7 +2349,16 @@ async def crm_bot_loop():
                     continue
                 if str(chat.get("id")) != str(bot_chat_id):
                     continue
+                if account_ads and await account_ads.handle(message):
+                    if ads:
+                        ads.draft = None
+                    continue
+                if ads and text == AccountAds.BACK:
+                    await ads.menu()
+                    continue
                 if ads and await ads.handle(message):
+                    if account_ads:
+                        account_ads.draft = None
                     continue
             except Exception as error:
                 # Advertising must never stop lead monitoring or the CRM loop.
