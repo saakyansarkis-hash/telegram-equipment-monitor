@@ -1713,6 +1713,36 @@ MENU_ALIASES = {
 }
 
 
+def tender_bot_api(method, params):
+    # Only the existing owner chat is used; do not log token or response body.
+    url=f"https://api.telegram.org/bot{bot_token}/{method}"
+    try:
+        req=urllib.request.Request(url,data=urllib.parse.urlencode(params).encode("utf-8"))
+        with urllib.request.urlopen(req,timeout=20) as response:
+            return bool(json.loads(response.read()).get("ok"))
+    except urllib.error.HTTPError as error:
+        if method=="editMessageText" and error.code==400:
+            try:
+                if "message is not modified" in error.read().decode("utf-8").lower():
+                    return True
+            except Exception:
+                pass
+        print("TENDER BOT HTTP:",error.code,flush=True)
+        return False
+    except Exception as error:
+        print("TENDER BOT ERROR:",type(error).__name__,flush=True)
+        return False
+
+
+def tender_catalog_view(body,keyboard,message_id=None):
+    params={"chat_id":bot_chat_id,"text":body,"disable_web_page_preview":"true",
+            "reply_markup":json.dumps({"inline_keyboard":keyboard},ensure_ascii=False)}
+    if message_id is not None:
+        params["message_id"]=message_id
+        return tender_bot_api("editMessageText",params)
+    return tender_bot_api("sendMessage",params)
+
+
 def send_bot_part(message, menu=False):
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
 
@@ -1870,7 +1900,7 @@ def get_bot_updates(offset=None):
 
     params = {
         "timeout": 20,
-        "allowed_updates": '["message"]',
+        "allowed_updates": '["message","callback_query"]',
     }
 
     if offset is not None:
@@ -2322,7 +2352,7 @@ async def winter_command(text):
 
 async def crm_bot_loop():
     try:
-        tenders = TenderMonitor(DATA_DIR / "tenders.sqlite3", send_to_bot)
+        tenders = TenderMonitor(DATA_DIR / "tenders.sqlite3", send_to_bot, tender_catalog_view)
         asyncio.create_task(tenders.loop())
     except Exception as error:
         print("TENDER INIT ERROR:", type(error).__name__, flush=True)
@@ -2347,6 +2377,21 @@ async def crm_bot_loop():
 
         for update in updates:
             offset = update["update_id"] + 1
+
+            callback=update.get("callback_query")
+            if callback:
+                try:
+                    msg=callback.get("message") or {}
+                    cb_chat=msg.get("chat") or {}
+                    data=callback.get("data") or ""
+                    if (tenders and cb_chat.get("type")=="private" and str(cb_chat.get("id"))==str(bot_chat_id)
+                            and str((callback.get("from") or {}).get("id"))==str(bot_chat_id)
+                            and re.fullmatch(r"tender:\d{1,5}",data) and isinstance(msg.get("message_id"),int)):
+                        await asyncio.to_thread(tender_bot_api,"answerCallbackQuery",{"callback_query_id":callback["id"]})
+                        await tenders.show_catalog(int(data.split(":")[1]),msg["message_id"])
+                except Exception as error:
+                    print("TENDER VIEW ERROR:",type(error).__name__,flush=True)
+                continue
 
             message = update.get("message") or {}
             chat = message.get("chat") or {}
