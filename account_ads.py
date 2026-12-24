@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 
 from ads_broadcast import Ads
+from group_rules import relevant, sort_key, classify, rule_link, read_rules, PAID, CONDITIONAL
 
 MAX_MEDIA = 20 * 1024 * 1024
 MAX_GROUPS = 10
@@ -32,12 +33,15 @@ class AccountAds(Ads):
     REPORT = "📊 История отправки от аккаунта"
     STOP = "❌ Остановить отправку от аккаунта"
     BACK = "↩️ К рассылке от бота"
+    SCAN = "🔎 Проверить правила групп"
 
     def __init__(self, token, owner_id, db_path, reply, client):
         super().__init__(token, owner_id, db_path, reply)
         self.client = client
         self.pending_rule = None
         self.pending_pair = None
+        self.scan_task = None
+        self.scan_stop = False
         self.db.execute("CREATE TABLE IF NOT EXISTS account_binding (owner_id TEXT PRIMARY KEY, session_id TEXT NOT NULL)")
         self.db.execute("""CREATE TABLE IF NOT EXISTS account_rules (
             chat_id TEXT PRIMARY KEY, title TEXT NOT NULL, message_id INTEGER NOT NULL,
@@ -143,6 +147,7 @@ class AccountAds(Ads):
         self.draft=None
         self.pending_rule=None
         self.stop_requested=True
+        self.scan_stop=True
         with self.db:
             self.db.execute("DELETE FROM account_binding WHERE owner_id=?",(self.owner,))
             self.db.execute("DELETE FROM account_rules")
@@ -169,7 +174,7 @@ class AccountAds(Ads):
         if not message or not getattr(message, "sender_id", None):
             return None
         body = getattr(message, "raw_text", "") or ""
-        if not self.allowed_rule(body):
+        if not self.allowed_rule(body) or PAID.search(body) or CONDITIONAL.search(body):
             return None
         permissions = await self.client.get_permissions(entity, message.sender_id)
         if not (getattr(permissions, "is_admin", False) or getattr(permissions, "is_creator", False)):
@@ -182,6 +187,7 @@ class AccountAds(Ads):
             reply_markup=json.dumps({"keyboard":[
                 [{"text":self.CREATE}],
                 [{"text":self.SOURCES},{"text":self.APPROVED}],
+                [{"text":self.SCAN}],
                 [{"text":self.REPORT},{"text":self.STOP}],
                 [{"text":self.BACK},{"text":"🏠 Меню"}],
             ],"resize_keyboard":True},ensure_ascii=False))
@@ -211,6 +217,62 @@ class AccountAds(Ads):
             ("\n".join(lines) or "На этой странице пусто.")+
             "\n\nПоиск: /account_groups 1 неруд\nСледующая страница: /account_groups "+str(page+1)+(" "+query if query else "")+
             "\nДля подключения скопируй ссылку на сообщение администратора, где разрешена коммерческая реклама, и отправь /account_allow ССЫЛКА. Группы форума и каналы не включены.")
+
+    async def start_scan(self, args):
+        if self.scan_task and not self.scan_task.done():
+            await self.say("Проверка уже запущена.")
+            return
+        if self.task and not self.task.done():
+            await self.say("Дождись завершения отправки.")
+            return
+        if not await self.identity_ok():
+            await self.identity_report()
+            return
+        page = 1
+        if args and args[0].isdigit():
+            page = min(1000,max(1,int(args[0])))
+            args = args[1:]
+        query = " ".join(args).casefold()
+        self.scan_stop = False
+        await self.say("Проверяю до 5 групп: описание и до 3 закреплённых сообщений. Только чтение, без публикаций и вступления. При ограничении Telegram проверка остановится.")
+        self.scan_task = asyncio.create_task(self.scan_rules(page,query))
+
+    async def scan_rules(self,page,query):
+        labels = {"paid":"💰 Платное размещение или цена в правилах","blocked":"🔴 Есть запрет рекламы","unclear":"🟡 Требуется уточнение","description":"🟡 Разрешение в описании — нужен источник от администратора","candidate":"🟢 Найдено разрешение администратора — проверь условия"}
+        try:
+            groups = await self.visible()
+            rows = [(cid,title,entity) for cid,(title,entity) in groups.items()
+                    if relevant(title) and (not query or query in title.casefold())]
+            rows.sort(key=lambda r:sort_key(r[1]))
+            batch = rows[(page-1)*5:page*5]
+            report = [f"Проверка правил: {len(rows)} тематических групп, страница {page}/{max(1,(len(rows)+4)//5)}."]
+            for cid,title,entity in batch:
+                if self.scan_stop or not await self.identity_ok():
+                    report.append("Проверка остановлена.")
+                    break
+                try:
+                    about,pins = await read_rules(self.client,entity,self.allowed_rule)
+                    status,mid = classify(title,about,pins,self.allowed_rule)
+                    line = f"{labels[status]}\n{title}"
+                    if mid:
+                        link = rule_link(cid,getattr(entity,"username",None),mid)
+                        if link:
+                            line += "\nПравило: "+link+"\nПроверить и подтвердить: /account_allow "+link
+                        else:
+                            line += "\nСсылка недоступна — проверь правило вручную."
+                    report.append(line)
+                except Exception as error:
+                    report.append(f"⚠️ {title}: {type(error).__name__}. Проверка остановлена, без повторных попыток.")
+                    break
+                await asyncio.sleep(2)
+            if not batch:
+                report.append("На этой странице нет групп.")
+            if page*5<len(rows):
+                report.append(f"Следующая страница: /account_scan {page+1}"+(" "+query if query else ""))
+            report.append("Ни одна группа не подключена автоматически. Зелёный статус — найденный кандидат, не гарантия разрешения. Проверь ограничения на материалы, частоту и формат.")
+            await self.say("\n\n".join(report))
+        except Exception as error:
+            await self.say("Проверка остановлена: "+type(error).__name__+". Не повторяй запрос при ограничениях Telegram.")
 
     async def request_rule(self, link):
         self.pending_rule = None
@@ -315,7 +377,7 @@ class AccountAds(Ads):
         if chat.get("type")!="private" or str(chat.get("id"))!=self.owner or str(sender.get("id"))!=self.owner:
             return False
         raw=(message.get("text") or "").strip()
-        aliases={self.OPEN:"/account_ads",self.SOURCES:"/account_groups",self.APPROVED:"/account_approved",self.CREATE:"/account_new",self.REPORT:"/account_history",self.STOP:"/account_cancel"}
+        aliases={self.OPEN:"/account_ads",self.SOURCES:"/account_groups",self.APPROVED:"/account_approved",self.CREATE:"/account_new",self.REPORT:"/account_history",self.STOP:"/account_cancel",self.SCAN:"/account_scan"}
         text=aliases.get(raw,raw)
         parts=text.split()
         command=parts[0].split("@")[0].lower() if parts else ""
@@ -338,6 +400,8 @@ class AccountAds(Ads):
             await self.unlink()
         elif command=="/account_groups":
             await self.show_visible(parts[1:])
+        elif command=="/account_scan":
+            await self.start_scan(parts[1:])
         elif command=="/account_allow":
             if len(parts)==2:
                 await self.request_rule(parts[1])
@@ -366,7 +430,8 @@ class AccountAds(Ads):
             self.draft=None
             self.pending_rule=None
             self.stop_requested=True
-            await self.say("Отмена принята. Начатая отправка может завершиться; следующие группы не обрабатываются.")
+            self.scan_stop=True
+            await self.say("Отмена принята. Начатая операция может завершиться; следующие группы не обрабатываются.")
         elif command=="/account_new":
             if self.task and not self.task.done():
                 await self.say("Предыдущая рассылка ещё выполняется.")
