@@ -458,8 +458,8 @@ class AccountAds(Ads):
                 d.update(stage="confirm",selected=selected,nonce=nonce)
                 await self.say("Публикация от твоего аккаунта:\n"+"\n".join(r[1] for r in selected)+"\n\nПроверь, что объявление и момент публикации соответствуют правилам всех групп. Для отправки: /account_send "+nonce+"\nОтмена: /account_cancel")
             elif command=="/account_send" and d["stage"]=="confirm" and len(parts)==2 and secrets.compare_digest(parts[1],d["nonce"]):
-                if self.task and not self.task.done():
-                    await self.say("Дождись завершения текущей рассылки.")
+                if (self.task and not self.task.done()) or (self.scan_task and not self.scan_task.done()):
+                    await self.say("Дождись завершения текущей отправки или проверки правил.")
                     return True
                 self.draft=None
                 self.stop_requested=False
