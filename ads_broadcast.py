@@ -33,6 +33,7 @@ class Ads:
         self.db.commit()
         self.draft = None
         self.task = None
+        self.stop_requested = False
 
     def _api(self, method, **params):
         url = f"https://api.telegram.org/bot{self.token}/{method}"
@@ -119,13 +120,17 @@ class Ads:
         sent = failed = 0
         try:
             for chat_id, title in draft["selected"]:
+                if self.stop_requested:
+                    break
                 # Consent may have been withdrawn after the preview.
                 if not self.db.execute("SELECT 1 FROM ad_groups WHERE chat_id=?", (chat_id,)).fetchone():
                     failed += 1
+                    with self.db:
+                        self.db.execute("INSERT INTO ad_history VALUES(?,?,?)", (time.time(), title, "согласие отозвано"))
                     continue
                 status = "отправлено"
                 try:
-                    await self.api("copyMessage", chat_id=chat_id, from_chat_id=self.owner, message_id=draft["message_id"])
+                    await self.api(draft["method"], chat_id=chat_id, **draft["payload"])
                     sent += 1
                 except AdsError as e:
                     failed += 1
@@ -174,8 +179,8 @@ class Ads:
             self.draft = None
             # A confirmed campaign stops before subsequent groups; no undo of delivered posts.
             if self.task and not self.task.done():
-                self.task.cancel()
-            await self.say("Отменено. Уже отправленные объявления не удаляются.")
+                self.stop_requested = True
+            await self.say("Отмена принята. Текущая отправка может завершиться; следующие группы не обрабатываются. Уже отправленные объявления не удаляются.")
         elif command in {"/ads_to","/ads_send"}:
             if not self.draft or time.time() > self.draft["expires"]:
                 self.draft = None
@@ -199,6 +204,7 @@ class Ads:
                     return True
                 draft, self.draft = self.draft, None
                 await self.say("Рассылка запущена.")
+                self.stop_requested = False
                 self.task = asyncio.create_task(self.send_campaign(draft))
             else:
                 await self.say("Неверная команда или этап. /ads_cancel — отмена.")
@@ -216,7 +222,16 @@ class Ads:
                     self.draft=None
                     await self.show_groups()
                 else:
-                    self.draft.update(stage="select",message_id=message["message_id"],groups=rows)
+                    if message.get("photo"):
+                        method = "sendPhoto"
+                        payload = {"photo":message["photo"][-1]["file_id"],"caption":message.get("caption","")}
+                    elif message.get("video"):
+                        method = "sendVideo"
+                        payload = {"video":message["video"]["file_id"],"caption":message.get("caption","")}
+                    else:
+                        method = "sendMessage"
+                        payload = {"text":message["text"]}
+                    self.draft.update(stage="select",method=method,payload=payload,groups=rows)
                     lines=[f"{i}. {title}" for i,(_,title) in enumerate(rows,1)]
                     for start in range(0,len(lines),20):
                         await self.say("\n".join(lines[start:start+20]))
