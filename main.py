@@ -13,6 +13,7 @@ import urllib.error
 
 from ads_broadcast import Ads
 from account_ads import AccountAds
+from tender_monitor import TenderMonitor
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
@@ -1694,6 +1695,7 @@ ALL_STREAM_MENU = (
     "🔍 Найти группы — поиск новых источников.\n"
     "📊 Статистика — результаты мониторинга.\n"
     "📢 Рассылка — ручная отправка рекламы в разрешённые группы.\n"
+    "🏆 Тендеры — асфальтирование, благоустройство, ямочный ремонт; Москва и МО.\n"
     "🔐 Требуется проверка — группы с одобрением или капчей; проверяешь сам.\n"
     "🚫 Платные источники — исключённые каналы; /exclude @username — исключить источник.\n"
     "Ничего выбирать для получения уведомлений не нужно."
@@ -1720,7 +1722,7 @@ def send_bot_part(message, menu=False):
         "disable_web_page_preview": "true",
         **({"reply_markup": json.dumps({"keyboard": [
             [{"text": "📋 Все заявки"}],
-            [{"text": "📢 Рассылка"}],
+            [{"text": "📢 Рассылка"}, {"text": "🏆 Тендеры"}],
             [{"text": "♻️ Отвалы и приём"}],
             [{"text": "📡 Группы"}, {"text": "🔍 Найти группы"}],
             [{"text": "🔐 Требуется проверка"}, {"text": "🚫 Платные источники"}],
@@ -2320,6 +2322,12 @@ async def winter_command(text):
 
 async def crm_bot_loop():
     try:
+        tenders = TenderMonitor(DATA_DIR / "tenders.sqlite3", send_to_bot)
+        asyncio.create_task(tenders.loop())
+    except Exception as error:
+        print("TENDER INIT ERROR:", type(error).__name__, flush=True)
+        tenders = None
+    try:
         ads = Ads(bot_token, bot_chat_id, DATA_DIR / "ads.sqlite3", send_to_bot)
     except Exception as error:
         print("ADS INIT ERROR:", type(error).__name__, flush=True)
@@ -2350,6 +2358,12 @@ async def crm_bot_loop():
                 if account_ads and (await account_ads.link_command(message) or await account_ads.revoke_command(message)):
                     continue
                 if str(chat.get("id")) != str(bot_chat_id):
+                    continue
+                if tenders and chat.get("type") == "private" and str((message.get("from") or {}).get("id")) == str(bot_chat_id) and await tenders.handle(text):
+                    if ads:
+                        ads.draft = None
+                    if account_ads:
+                        account_ads.draft = None
                     continue
                 if account_ads and await account_ads.handle(message):
                     if ads:

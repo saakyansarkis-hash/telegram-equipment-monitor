@@ -97,3 +97,6 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.ads.pending_pair=(uid,code,time.time()-1)
         await self.ads.link_command({"chat":{"id":999,"type":"private"},"from":{"id":999},"text":"/account_link "+code})
         self.assertFalse(await self.ads.identity_ok())
+
+# Include tender regression tests in existing production build test suite.
+from test_tender_monitor import TenderTests
