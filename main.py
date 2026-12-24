@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 
-from ads_broadcast import Ads, AdsError
+from ads_broadcast import Ads
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
@@ -2318,7 +2318,11 @@ async def winter_command(text):
 
 
 async def crm_bot_loop():
-    ads = Ads(bot_token, bot_chat_id, DATA_DIR / "ads.sqlite3", send_to_bot)
+    try:
+        ads = Ads(bot_token, bot_chat_id, DATA_DIR / "ads.sqlite3", send_to_bot)
+    except Exception as error:
+        print("ADS INIT ERROR:", type(error).__name__, flush=True)
+        ads = None
     offset = None
 
     while True:
@@ -2335,11 +2339,11 @@ async def crm_bot_loop():
             text = (message.get("text") or "").strip()
 
             try:
-                if await ads.group_command(message):
+                if ads and await ads.group_command(message):
                     continue
                 if str(chat.get("id")) != str(bot_chat_id):
                     continue
-                if await ads.handle(message):
+                if ads and await ads.handle(message):
                     continue
             except Exception as error:
                 # Advertising must never stop lead monitoring or the CRM loop.
