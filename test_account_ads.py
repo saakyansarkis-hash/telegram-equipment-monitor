@@ -67,3 +67,33 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         await self.ads.send_account({"kind":"text","text":"Продам","selected":rows})
         self.client.send_message.assert_not_awaited()
         self.assertEqual(self.ads.approved_rows(),[])
+
+
+    async def test_second_account_pair_and_revoke(self):
+        self.client.get_me.return_value=SimpleNamespace(id=999,bot=False)
+        self.ads.api=AsyncMock()
+        await self.ads.handle(owner("/account_pair"))
+        code=self.ads.pending_pair[1]
+        def other(uid, command):
+            return {"chat":{"id":uid,"type":"private"},"from":{"id":uid},"text":command}
+        await self.ads.link_command(other(888,"/account_link "+code))
+        self.assertFalse(await self.ads.identity_ok())
+        await self.ads.link_command(other(999,"/account_link wrong"))
+        self.assertFalse(await self.ads.identity_ok())
+        await self.ads.link_command(other(999,"/account_link "+code))
+        self.assertTrue(await self.ads.identity_ok())
+        self.assertIsNone(self.ads.pending_pair)
+        self.assertFalse(await self.ads.handle(other(999,"/account_new")))
+        await self.ads.revoke_command(other(888,"/account_revoke"))
+        self.assertTrue(await self.ads.identity_ok())
+        await self.ads.revoke_command(other(999,"/account_revoke"))
+        self.assertFalse(await self.ads.identity_ok())
+        self.client.send_message.assert_not_awaited()
+
+    async def test_expired_pair(self):
+        self.client.get_me.return_value=SimpleNamespace(id=999,bot=False)
+        await self.ads.handle(owner("/account_pair"))
+        uid,code,_=self.ads.pending_pair
+        self.ads.pending_pair=(uid,code,time.time()-1)
+        await self.ads.link_command({"chat":{"id":999,"type":"private"},"from":{"id":999},"text":"/account_link "+code})
+        self.assertFalse(await self.ads.identity_ok())
