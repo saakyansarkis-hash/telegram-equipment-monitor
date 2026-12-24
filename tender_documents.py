@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 import zipfile
 import xml.etree.ElementTree as ET
@@ -19,7 +20,7 @@ MAX_TEXT=100000
 MAX_EXPANDED=32*1024*1024
 
 def safe_url(url):
-    if not isinstance(url,str) or len(url)>2500 or any(ord(c)<32 for c in url):
+    if not isinstance(url,str) or not url.strip() or len(url)>2500 or any(ord(c)<32 for c in url):
         return None
     try:
         p=urllib.parse.urlsplit(urllib.parse.urljoin(BASE+"/",url))
