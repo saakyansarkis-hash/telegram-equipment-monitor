@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 
+from ads_broadcast import Ads
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
@@ -1691,6 +1692,7 @@ ALL_STREAM_MENU = (
     "📡 Группы — подключённые источники.\n"
     "🔍 Найти группы — поиск новых источников.\n"
     "📊 Статистика — результаты мониторинга.\n"
+    "📢 Рассылка — ручная отправка рекламы в разрешённые группы.\n"
     "🔐 Требуется проверка — группы с одобрением или капчей; проверяешь сам.\n"
     "🚫 Платные источники — исключённые каналы; /exclude @username — исключить источник.\n"
     "Ничего выбирать для получения уведомлений не нужно."
@@ -1717,6 +1719,7 @@ def send_bot_part(message, menu=False):
         "disable_web_page_preview": "true",
         **({"reply_markup": json.dumps({"keyboard": [
             [{"text": "📋 Все заявки"}],
+            [{"text": "📢 Рассылка"}],
             [{"text": "♻️ Отвалы и приём"}],
             [{"text": "📡 Группы"}, {"text": "🔍 Найти группы"}],
             [{"text": "🔐 Требуется проверка"}, {"text": "🚫 Платные источники"}],
@@ -2315,6 +2318,11 @@ async def winter_command(text):
 
 
 async def crm_bot_loop():
+    try:
+        ads = Ads(bot_token, bot_chat_id, DATA_DIR / "ads.sqlite3", send_to_bot)
+    except Exception as error:
+        print("ADS INIT ERROR:", type(error).__name__, flush=True)
+        ads = None
     offset = None
 
     while True:
@@ -2330,7 +2338,16 @@ async def crm_bot_loop():
             chat = message.get("chat") or {}
             text = (message.get("text") or "").strip()
 
-            if str(chat.get("id")) != str(bot_chat_id):
+            try:
+                if ads and await ads.group_command(message):
+                    continue
+                if str(chat.get("id")) != str(bot_chat_id):
+                    continue
+                if ads and await ads.handle(message):
+                    continue
+            except Exception as error:
+                # Advertising must never stop lead monitoring or the CRM loop.
+                print("ADS ERROR:", type(error).__name__, flush=True)
                 continue
 
             if await winter_command(text):
