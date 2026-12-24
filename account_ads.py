@@ -37,6 +37,8 @@ class AccountAds(Ads):
         super().__init__(token, owner_id, db_path, reply)
         self.client = client
         self.pending_rule = None
+        self.pending_pair = None
+        self.db.execute("CREATE TABLE IF NOT EXISTS account_binding (owner_id TEXT PRIMARY KEY, session_id TEXT NOT NULL)")
         self.db.execute("""CREATE TABLE IF NOT EXISTS account_rules (
             chat_id TEXT PRIMARY KEY, title TEXT NOT NULL, message_id INTEGER NOT NULL,
             rule_hash TEXT NOT NULL, stamp REAL NOT NULL)""")
@@ -69,21 +71,82 @@ class AccountAds(Ads):
             raise ValueError("rule link")
         return target, int(parts[-1])
 
+    def linked_id(self):
+        row = self.db.execute("SELECT session_id FROM account_binding WHERE owner_id=?", (self.owner,)).fetchone()
+        return row[0] if row else None
+
     async def identity_ok(self):
         me = await self.client.get_me()
-        return bool(me and not getattr(me, "bot", False) and str(me.id) == self.owner)
+        return bool(me and not getattr(me, "bot", False) and str(me.id) in {self.owner, self.linked_id()})
 
     async def identity_report(self):
         me = await self.client.get_me()
         if not me or getattr(me, "bot", False):
             await self.say("Подключённая сессия не является обычным Telegram-аккаунтом. Отправка запрещена.")
-            return
-        session_suffix = str(me.id)[-4:]
-        owner_suffix = self.owner[-4:]
-        if str(me.id) == self.owner:
-            await self.say("Аккаунты совпадают. Если список групп не загружается, нужна отдельная диагностика Telegram.")
+        elif str(me.id) == self.owner:
+            await self.say("Аккаунты совпадают. Рассылка доступна в разрешённые группы.")
+        elif str(me.id) == self.linked_id():
+            await self.say("Второй аккаунт подтверждён. Управление с основного аккаунта, публикация со второго. Группы: /account_groups")
         else:
-            await self.say(f"Аккаунты различаются. ID сессии мониторинга заканчивается на {session_suffix}, ID твоего чата с ботом — на {owner_suffix}. Отправка от имени другого аккаунта заблокирована. Проверь, какой аккаунт подключён к Railway. Не отправляй токены, коды входа или Telegram-сессию в чат.")
+            await self.say("Подключён второй аккаунт. Чтобы разрешить управление с основного, отправь /account_pair. Потребуется одноразовое подтверждение со второго аккаунта.")
+
+    async def start_pair(self):
+        me = await self.client.get_me()
+        if not me or getattr(me, "bot", False):
+            await self.say("Не найдена пользовательская сессия Telegram.")
+            return
+        if await self.identity_ok():
+            await self.identity_report()
+            return
+        code = secrets.token_hex(8)
+        self.pending_pair = (str(me.id), code, time.time()+600)
+        await self.say("Переключись в Telegram на второй аккаунт, открой @spec_clients_bot, нажми Start и отправь ему эту команду:\n/account_link "+code+"\nКод действует 10 минут. Это код привязки нашего бота, не код входа Telegram. Затем вернись в основной аккаунт. Никаких объявлений не отправится.")
+
+    async def link_command(self,message):
+        chat,sender=message.get("chat") or {},message.get("from") or {}
+        parts=(message.get("text") or "").strip().split()
+        if not parts or parts[0].lower()!="/account_link":
+            return False
+        if chat.get("type")!="private" or str(chat.get("id"))!=str(sender.get("id")) or sender.get("is_bot"):
+            return True
+        pending=self.pending_pair
+        if not pending or len(parts)!=2 or time.time()>pending[2] or str(sender.get("id"))!=pending[0] or not secrets.compare_digest(parts[1],pending[1]):
+            return True
+        me=await self.client.get_me()
+        if not me or getattr(me,"bot",False) or str(me.id)!=pending[0]:
+            return True
+        self.pending_pair=None
+        self.draft=None
+        self.pending_rule=None
+        self.stop_requested=True
+        with self.db:
+            self.db.execute("DELETE FROM account_rules")
+            self.db.execute("INSERT OR REPLACE INTO account_binding VALUES(?,?)",(self.owner,pending[0]))
+        await self.say("✅ Второй Telegram-аккаунт подтверждён. Управляй рассылкой здесь, в основном аккаунте. Нажми «Мои строительные группы». Разрешения групп нужно подключить отдельно. Отвязать: /account_unlink")
+        try:
+            await self.api("sendMessage",chat_id=str(sender["id"]),text="Второй аккаунт подтверждён для управления рассылкой с основного аккаунта. Для отзыва разрешения отправь /account_revoke.")
+        except Exception:
+            pass
+        return True
+
+    async def revoke_command(self,message):
+        chat,sender=message.get("chat") or {},message.get("from") or {}
+        if (message.get("text") or "").strip()!="/account_revoke":
+            return False
+        if chat.get("type")!="private" or str(chat.get("id"))!=str(sender.get("id")) or str(sender.get("id"))!=self.linked_id():
+            return True
+        await self.unlink()
+        return True
+
+    async def unlink(self):
+        self.pending_pair=None
+        self.draft=None
+        self.pending_rule=None
+        self.stop_requested=True
+        with self.db:
+            self.db.execute("DELETE FROM account_binding WHERE owner_id=?",(self.owner,))
+            self.db.execute("DELETE FROM account_rules")
+        await self.say("Привязка второго аккаунта удалена, разрешения групп очищены. Отправка со второго аккаунта остановлена.")
 
     async def visible(self):
         if not await self.identity_ok():
@@ -208,7 +271,7 @@ class AccountAds(Ads):
                     media = await asyncio.to_thread(self._download,draft["file_id"],folder,draft["kind"])
                 visible = await self.visible()
                 for cid,title,mid,digest,stamp in draft["selected"]:
-                    if self.stop_requested:
+                    if self.stop_requested or not await self.identity_ok():
                         break
                     current = self.db.execute("SELECT message_id,rule_hash,stamp FROM account_rules WHERE chat_id=?",(cid,)).fetchone()
                     if (not current or tuple(current)!=(mid,digest,stamp) or time.time()-stamp>=RULE_MAX_AGE
@@ -225,7 +288,7 @@ class AccountAds(Ads):
                             await self.say("Правила изменились или удалены: "+title)
                             continue
                         # Mark before sending: no automatic retry after uncertain network outcome.
-                        if self.stop_requested:
+                        if self.stop_requested or not await self.identity_ok():
                             break
                         with self.db:
                             attempt=self.db.execute("INSERT INTO account_attempts(chat_id,title,stamp,status) VALUES(?,?,?,?)",(cid,title,time.time(),"отправка начата; результат не подтверждён")).lastrowid
@@ -269,6 +332,10 @@ class AccountAds(Ads):
             await self.account_menu()
         elif command=="/account_identity":
             await self.identity_report()
+        elif command=="/account_pair":
+            await self.start_pair()
+        elif command=="/account_unlink":
+            await self.unlink()
         elif command=="/account_groups":
             await self.show_visible(parts[1:])
         elif command=="/account_allow":
