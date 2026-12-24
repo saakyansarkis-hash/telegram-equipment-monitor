@@ -20,6 +20,10 @@ ALLOW = re.compile(r"(?:реклам\w*|объявлени\w*|коммерчес
 DENY = re.compile(r"(?:реклам\w*|объявлени\w*).{0,45}(?:запрещ\w*|не\s+разреш\w*|только\s+платн\w*|нельзя)|(?:запрещ\w*|нельзя|не\s+разреш\w*).{0,45}(?:реклам\w*|объявлени\w*)", re.I | re.S)
 
 
+class AccountIdentityError(ValueError):
+    pass
+
+
 class AccountAds(Ads):
     OPEN = "👤 Рассылка от моего имени"
     SOURCES = "📚 Мои строительные группы"
@@ -69,9 +73,21 @@ class AccountAds(Ads):
         me = await self.client.get_me()
         return bool(me and not getattr(me, "bot", False) and str(me.id) == self.owner)
 
+    async def identity_report(self):
+        me = await self.client.get_me()
+        if not me or getattr(me, "bot", False):
+            await self.say("Подключённая сессия не является обычным Telegram-аккаунтом. Отправка запрещена.")
+            return
+        session_suffix = str(me.id)[-4:]
+        owner_suffix = self.owner[-4:]
+        if str(me.id) == self.owner:
+            await self.say("Аккаунты совпадают. Если список групп не загружается, нужна отдельная диагностика Telegram.")
+        else:
+            await self.say(f"Аккаунты различаются. ID сессии мониторинга заканчивается на {session_suffix}, ID твоего чата с ботом — на {owner_suffix}. Отправка от имени другого аккаунта заблокирована. Проверь, какой аккаунт подключён к Railway. Не отправляй токены, коды входа или Telegram-сессию в чат.")
+
     async def visible(self):
         if not await self.identity_ok():
-            raise ValueError("Telegram account differs from owner chat")
+            raise AccountIdentityError("Telegram account differs from owner chat")
         groups = {}
         async for dialog in self.client.iter_dialogs():
             entity = dialog.entity
@@ -114,8 +130,11 @@ class AccountAds(Ads):
         query = " ".join(args).casefold()
         try:
             groups = await self.visible()
+        except AccountIdentityError:
+            await self.identity_report()
+            return
         except Exception as error:
-            await self.say("Не удалось получить группы аккаунта: "+type(error).__name__+". При ограничениях Telegram не повторяй запрос.")
+            await self.say("Не удалось получить группы аккаунта: "+type(error).__name__+". При ограничениях Telegram не повторяй запрос. Проверка аккаунта: /account_identity")
             return
         rows = sorted(groups.items(),key=lambda row:row[1][0].casefold())
         rows = [(cid,title,entity) for cid,(title,entity) in rows if not query or query in title.casefold()]
@@ -248,6 +267,8 @@ class AccountAds(Ads):
         if command=="/account_ads":
             self.draft=None
             await self.account_menu()
+        elif command=="/account_identity":
+            await self.identity_report()
         elif command=="/account_groups":
             await self.show_visible(parts[1:])
         elif command=="/account_allow":
