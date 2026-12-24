@@ -1,1 +1,2 @@
 telethon
+pypdf>=6.0,<7
