@@ -82,6 +82,44 @@ class TenderTests(unittest.IsolatedAsyncioTestCase):
             monitor.db.close()
 
 
+    async def test_hidden_tenders_persist_and_restore(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+        from tender_documents import item_key
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"tenders.sqlite3"
+            view=Mock(return_value=True)
+            monitor=TenderMonitor(path,lambda text:True,view)
+            item=normalize(self.row(reg_number="123",title="Ямочный ремонт в Люберцах"))
+            other=normalize(self.row(reg_number="456",title="Асфальтирование дворов"))
+            with patch("tender_monitor.scan",return_value=([item,other],False)):
+                await monitor.run_scan()
+                await monitor.show_catalog()
+                buttons=[b for row in view.call_args.args[1] for b in row]
+                self.assertIn("thide:"+item_key(item)+":1",[b.get("callback_data") for b in buttons])
+                self.assertTrue(monitor.hide_item(item_key(item)))
+                self.assertFalse(monitor.hide_item(item_key(item)))
+                await monitor.run_scan()
+                self.assertEqual([x["id"] for x in monitor.catalog()],["456"])
+                self.assertEqual(monitor.hidden_count(),1)
+                monitor.db.close()
+                monitor=TenderMonitor(path,lambda text:True,view)
+                self.assertEqual([x["id"] for x in monitor.catalog()],["456"])
+                await monitor.show_hidden()
+                self.assertIn(item["title"],view.call_args.args[0])
+                self.assertTrue(monitor.restore_item(item_key(item)))
+                self.assertEqual(len(monitor.catalog()),2)
+                self.assertEqual(monitor.hidden_count(),0)
+                self.assertTrue(monitor.hide_item(item_key(item)))
+                with patch("tender_monitor.scan",return_value=([other],False)):
+                    await monitor.run_scan()
+                self.assertTrue(monitor.restore_item(item_key(item)))
+                self.assertEqual([x["id"] for x in monitor.catalog()],["456"])
+                monitor.db.close()
+
+
+
 class TenderDocumentTests(unittest.TestCase):
     def test_safe_urls(self):
         from tender_documents import safe_url

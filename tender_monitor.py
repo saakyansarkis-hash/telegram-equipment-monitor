@@ -241,6 +241,7 @@ class TenderMonitor:
         self.task=None
         self.db.execute("CREATE TABLE IF NOT EXISTS tender_items (id TEXT PRIMARY KEY, payload TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0)")
         self.db.execute("CREATE TABLE IF NOT EXISTS tender_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS tender_hidden (id TEXT PRIMARY KEY, payload TEXT NOT NULL, hidden_at REAL NOT NULL)")
         self.db.commit()
 
     def meta(self,key,default=""):
@@ -257,7 +258,7 @@ class TenderMonitor:
     def catalog(self):
         now=dt.datetime.now(MSK)
         items=[]
-        for (payload,) in self.db.execute("SELECT payload FROM tender_items"):
+        for (payload,) in self.db.execute("SELECT payload FROM tender_items WHERE id NOT IN (SELECT id FROM tender_hidden)"):
             try:
                 item=json.loads(payload)
                 end=deadline(item["deadline"])
@@ -267,8 +268,57 @@ class TenderMonitor:
                 continue
         return sorted(items,key=lambda x:(geo(x,self.meta("area"))[0],x["deadline"],x["id"]))
 
-    def catalog_page(self,page=1):
-        items=self.catalog()
+    def hidden_count(self):
+        return self.db.execute("SELECT COUNT(*) FROM tender_hidden").fetchone()[0]
+
+    def hide_item(self,key):
+        item=next((x for x in self.catalog() if key==x["id"] or key==item_key(x)),None)
+        if not item:
+            return False
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO tender_hidden(id,payload,hidden_at) VALUES(?,?,?)",
+                            (item["id"],json.dumps(item,ensure_ascii=False),time.time()))
+        return True
+
+    def hidden_items(self):
+        items=[]
+        for (payload,) in self.db.execute("SELECT payload FROM tender_hidden ORDER BY hidden_at DESC,id"):
+            try:
+                items.append(json.loads(payload))
+            except (ValueError,TypeError):
+                continue
+        return items
+
+    def restore_item(self,key):
+        item=next((x for x in self.hidden_items() if key==item_key(x)),None)
+        if not item:
+            return False
+        # Do not recreate stale purchases: restore only removes the exclusion.
+        with self.db:
+            self.db.execute("DELETE FROM tender_hidden WHERE id=?",(item["id"],))
+        return True
+
+    async def show_hidden(self,page=1,message_id=None):
+        items=self.hidden_items()
+        total=max(1,(len(items)+2)//3)
+        page=max(1,min(page,total))
+        body=f"🗃 Удалённые тендеры: {len(items)} · {page}/{total}\nЭти закупки не появляются при обновлении каталога. Восстановленная закупка вернётся, если она ещё есть в актуальных результатах."
+        keyboard=[]
+        for i,item in enumerate(items[(page-1)*3:page*3],1):
+            body+=f"\n\n{i}. {item['title'][:450]}\nНМЦК: {rub(item['price'])}\n№ {item['id']}"
+            keyboard.append([{"text":f"↩️ Восстановить {i}","callback_data":f"trestore:{item_key(item)}:{page}"}])
+        nav=[]
+        if page>1:
+            nav.append({"text":"◀️ Назад","callback_data":f"thidden:{page-1}"})
+        if page<total:
+            nav.append({"text":"Вперёд ▶️","callback_data":f"thidden:{page+1}"})
+        if nav:
+            keyboard.append(nav)
+        keyboard.append([{"text":"🏆 Каталог","callback_data":"tender:1"}])
+        await self.doc_view(body,keyboard,message_id)
+
+    def catalog_page(self,page=1,items=None):
+        items=self.catalog() if items is None else items
         total=max(1,(len(items)+1)//2)
         page=max(1,min(page,total))
         last=self.meta("last_success")
@@ -290,7 +340,8 @@ class TenderMonitor:
         return header+"\n\n"+("\n\n".join(cards) or "Подходящих закупок в каталоге пока нет.")+"\n\nИсточник: GenTender (ЕИС и малые закупки). Частные торги вне источника не подключены.",page,total
 
     async def show_catalog(self,page=1,message_id=None):
-        body,page,total=self.catalog_page(page)
+        items=self.catalog()
+        body,page,total=self.catalog_page(page,items)
         body+="\n\n/tender_area — изменить приоритет районов\n/tender_calc — расчёт расходов\n/tender_scan — обновить данные"
         if self.view:
             buttons=[]
@@ -300,12 +351,13 @@ class TenderMonitor:
                 buttons.append({"text":"Вперёд ▶️","callback_data":f"tender:{page+1}"})
             keyboard=[buttons] if buttons else []
             keyboard.append([{"text":"🔄 Показать каталог","callback_data":f"tender:{page}"}])
-            shown=self.catalog()[(page-1)*2:page*2]
+            shown=items[(page-1)*2:page*2]
             links=await asyncio.gather(*(asyncio.to_thread(eis_button,item,True) for item in shown))
             for i,(item,link) in enumerate(zip(shown,links),1):
                 if link:
                     keyboard.append([link])
-                keyboard.append([{"text":f"📂 Документы тендера {i}","callback_data":f"tdoc:{item_key(item)}:{page}"}])
+                keyboard.append([{"text":f"📂 Документы {i}","callback_data":f"tdoc:{item_key(item)}:{page}"},{"text":f"🗑 Удалить {i}","callback_data":f"thide:{item_key(item)}:{page}"}])
+            keyboard.append([{"text":f"🗃 Удалённые ({self.hidden_count()})","callback_data":"thidden:1"}])
             keyboard.append([{"text":"🔑 Подключить документы ЕИС","callback_data":"tconnect"}])
             await asyncio.to_thread(self.view,body,keyboard,message_id)
         else:
@@ -417,6 +469,14 @@ class TenderMonitor:
             await self.connect_docs(message_id,True)
         elif parts[0]=="tender":
             await self.show_catalog(int(parts[1]),message_id)
+        elif parts[0]=="thide":
+            self.hide_item(parts[1])
+            await self.show_catalog(int(parts[2]),message_id)
+        elif parts[0]=="thidden":
+            await self.show_hidden(int(parts[1]),message_id)
+        elif parts[0]=="trestore":
+            self.restore_item(parts[1])
+            await self.show_hidden(int(parts[2]),message_id)
         elif parts[0]=="tdoc":
             await self.show_docs(parts[1],int(parts[2]),message_id)
         elif parts[0]=="tdp":
@@ -464,6 +524,13 @@ class TenderMonitor:
             if len(text.split())>1 and text.split()[1].isdigit():
                 page=min(10000,int(text.split()[1]))
             await self.show_catalog(page)
+        elif cmd=="/tender_hidden":
+            await self.show_hidden()
+        elif cmd=="/tender_hide":
+            if self.hide_item(text.partition(" ")[2].strip()):
+                await self.say("Тендер удалён из каталога. Восстановление: /tender_hidden")
+            else:
+                await self.say("Закупка не найдена в активном каталоге.")
         elif cmd=="/eis":
             number=text.partition(" ")[2].strip()
             if not re.fullmatch(r"(?:\d{19}|\d{11})",number):
