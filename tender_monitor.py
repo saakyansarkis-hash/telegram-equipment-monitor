@@ -17,8 +17,39 @@ QUERIES=("асфальтирование","благоустройство","ям
 REGIONS=("Москва","Московская область")
 API="https://gentender.ru/api/tenders/search"
 EIS="https://zakupki.gov.ru/epz/order/extendedsearch/results.html"
-TOPIC=re.compile(r"асфальтирован|асфальтобетонн\w*\s+покрыти|асфальтов\w*\s+покрыти|благоустройств|ямочн\w*\s+ремонт",re.I)
-NOT_WORK=re.compile(r"^\s*(?:поставк|приобретени|закупк[аи]\s+(?:материал|асфальт|щеб|песк)|аренд|проектирован|разработк[аи]\s+проект|авторск\w+\s+надзор|строительн\w+\s+контрол)",re.I)
+# Match the main subject, not incidental mentions in the customer/object description.
+PREFIX=re.compile(r"^(?:(?:открытый\s+)?(?:электронный\s+)?(?:аукцион|конкурс|запрос\s+котировок)\s+на\s+(?:право\s+заключения\s+контракта\s+на\s+)?|(?:выполнени[ея]|проведени[ея]|осуществлени[ея])\s+(?:(?:комплекс[а]?\s+)?(?:строительн\w*|ремонтн\w*|дорожн\w*|комплексн\w*)\s+)?работ\s+(?:по\s+)?|(?:оказани[ея])\s+услуг\s+по\s+|работы\s+по\s+)",re.I)
+ASPHALT=re.compile(r"^(?:асфальтирован\w*|ямочн\w*\s+ремонт\w*|(?:(?:капитальн\w*|текущ\w*|локальн\w*)\s+)?(?:ремонт\w*|восстановлени\w*|устройств\w*|замен\w*|укладк\w*)\s+(?:(?:существующ\w*|верхн\w*\s+сло\w*|дорожн\w*)\s+)*(?:асфальт\w*|дорожн\w*\s+покрыти\w*))",re.I)
+LANDSCAPE=re.compile(r"^(?:(?:комплексн\w*|капитальн\w*)\s+)?(?:благоустройств\w*|ремонт\w*\s+(?:дворов\w*|дворов\w*\s+территори\w*|объект\w*\s+благоустройств\w*))",re.I)
+OTHER=re.compile(r"проектирован|проектн\w*\s+документац|изыскани|изыскательск|строительн\w+\s+контрол|авторск\w+\s+надзор|содержани[ея]|подбор\w*\s+мусор|уборк\w*|вывоз\w*\s+(?:снег|мусор|отход)|кошени|покос|уход\w*\s+за|полив|рукав\w*\s+высок|электрохимзащит|озеленени|посадк\w*\s+(?:дерев|цвет|куст)",re.I)
+NEAR=re.compile(r"\b(?:ювао|юго[- ]восточн\w*|люберц\w*|котельник\w*|дзержинск\w*|лыткарин\w*|жуковск\w*|раменск\w*|островц\w*|томилин\w*|красков\w*|некрасовк\w*|капотн\w*|печатник\w*|люблин\w*|жулебин\w*|кузьмин\w*|марьин\w*)\b",re.I)
+ADJACENT=re.compile(r"\b(?:вао|юао|балаших\w*|реутов\w*|видн\w*|домодедов\w*|бронниц\w*|ленинск\w*)\b",re.I)
+
+def category(title):
+    subject=" ".join(title.casefold().replace("ё","е").split()).lstrip("«\" ")
+    for _ in range(3):
+        subject=PREFIX.sub("",subject,count=1).lstrip("«\" ")
+    # Strictly reject service/design subjects and maintenance-only improvement.
+    primary=subject[:220]
+    if OTHER.search(primary):
+        return None
+    if ASPHALT.search(subject):
+        return "Асфальтирование / ямочный ремонт"
+    if LANDSCAPE.search(subject):
+        return "Благоустройство"
+    return None
+
+def geo(item,custom=""):
+    # The source supplies a region, not reliable site coordinates. Never use customer name.
+    title=item["title"].casefold()
+    places=[p.strip().casefold() for p in custom.split(",") if p.strip()]
+    if places and any(p in title for p in places):
+        return 0,"Приоритет по твоим районам (по названию)"
+    if NEAR.search(title):
+        return (1 if places else 0),"ЮВАО / ближний юго-восток МО (по названию)"
+    if ADJACENT.search(title):
+        return 2,"Соседняя зона (по названию)"
+    return 3,"Москва / МО — точный район не подтверждён"
 
 def price(value):
     try:
@@ -51,7 +82,7 @@ def normalize(row,now=None):
         return None
     if region.casefold() not in {"москва","г. москва","город москва","московская область"}:
         return None
-    if law not in {"44","223","zmo"} or not TOPIC.search(title) or NOT_WORK.search(title):
+    if law not in {"44","223","zmo"} or not category(title):
         return None
     if re.search(r"заверш|отмен|отказ|подведен|работа комиссии|рассмотрение заявок|при[её]м.{0,15}окончен|исполнен",status):
         return None
@@ -87,7 +118,7 @@ def scan():
                     break
             else:
                 truncated=True
-    return sorted(matches.values(),key=lambda x:x["deadline"]),truncated
+    return sorted(matches.values(),key=lambda x:(geo(x)[0],x["deadline"])),truncated
 
 def rub(value):
     return f"{Decimal(str(value)):,.0f}".replace(","," ")+" ₽"
@@ -129,44 +160,65 @@ class TenderMonitor:
     async def say(self,text):
         return await asyncio.to_thread(self.reply,text)
 
+    def catalog(self):
+        now=dt.datetime.now(MSK)
+        items=[]
+        for (payload,) in self.db.execute("SELECT payload FROM tender_items"):
+            try:
+                item=json.loads(payload)
+                end=deadline(item["deadline"])
+                if end and end>now and price(item["price"]) is not None and category(item["title"]):
+                    items.append(item)
+            except (ValueError,TypeError,KeyError):
+                continue
+        return sorted(items,key=lambda x:(geo(x,self.meta("area"))[0],x["deadline"],x["id"]))
+
+    def catalog_page(self,page=1):
+        items=self.catalog()
+        total=max(1,(len(items)+2)//3)
+        page=max(1,min(page,total))
+        last=self.meta("last_success")
+        stamp=dt.datetime.fromtimestamp(float(last),MSK).strftime("%d.%m %H:%M МСК") if last else "ещё нет"
+        header=(f"🏆 Тендеры | {len(items)} актуальных по сроку подачи | {page}/{total}\n"
+                "Москва и МО · 500 тыс.–20 млн ₽\n"
+                "Приоритет: "+(self.meta("area") or "ЮВАО, Люберцы и ближний юго-восток МО")+
+                f"\nОбновление: {stamp} · "+("пауза" if self.meta("paused")=="1" else "каждые 6 часов")+
+                "\nСортировка приблизительная, по названиям; адрес объекта проверяй в документации.")
+        if self.meta("error"):
+            header+="\n⚠️ Источник недоступен: "+self.meta("error")+"; показан сохранённый каталог."
+        if self.meta("truncated")=="1":
+            header+="\n⚠️ Выдача источника ограничена."
+        if self.lock.locked():
+            header+="\n⏳ Идёт обновление. Нажми «Показать каталог» позже."
+        cards=[]
+        for item in items[(page-1)*3:page*3]:
+            cards.append("📍 "+geo(item,self.meta("area"))[1]+"\n"+format_item(item))
+        return header+"\n\n"+("\n\n".join(cards) or "Подходящих закупок в каталоге пока нет.")+"\n\nИсточник: GenTender (ЕИС и малые закупки). Частные торги вне источника не подключены.",page,total
+
     async def run_scan(self,manual=False):
         if self.lock.locked():
-            if manual:
-                await self.say("Поиск тендеров уже выполняется.")
             return
         async with self.lock:
             self.put("last_attempt",time.time())
             try:
                 items,truncated=await asyncio.to_thread(scan)
+                # Atomic refresh; on failure keep previous snapshot. No unsolicited messages.
                 with self.db:
-                    for item in items:
-                        self.db.execute("INSERT INTO tender_items(id,payload) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",(item["id"],json.dumps(item,ensure_ascii=False)))
-                self.put("last_success",time.time())
-                self.put("error","")
-                self.put("warned_error","")
-                fresh=[item for item in items if not self.db.execute("SELECT notified FROM tender_items WHERE id=?",(item["id"],)).fetchone()[0]]
-                for i in range(0,min(len(fresh),15),3):
-                    if self.meta("paused")=="1" and not manual:
-                        break
-                    batch=fresh[i:i+3]
-                    if not await self.say("🏆 Новые подходящие тендеры\n\n"+"\n\n".join(format_item(x) for x in batch)):
-                        break
-                    with self.db:
-                        self.db.executemany("UPDATE tender_items SET notified=1 WHERE id=?",[(x["id"],) for x in batch])
-                if manual:
-                    await self.say(f"Проверка завершена. Подходящих открытых закупок: {len(items)}; новых до отправки: {len(fresh)}. Не более 15 уведомлений за цикл."+(" Выдача ограничена, охват неполный." if truncated else ""))
+                    self.db.execute("DELETE FROM tender_items")
+                    self.db.executemany("INSERT INTO tender_items(id,payload) VALUES(?,?)",
+                        [(item["id"],json.dumps(item,ensure_ascii=False)) for item in items])
+                    self.db.executemany("INSERT OR REPLACE INTO tender_meta VALUES(?,?)",
+                        [("last_success",str(time.time())),("error",""),("truncated","1" if truncated else "0"),("filter_version","2")])
+                print("TENDER CATALOG:",len(items),flush=True)
             except Exception as error:
                 label=type(error).__name__+(" "+str(error.code) if hasattr(error,"code") else "")
                 self.put("error",label)
                 print("TENDER SCAN ERROR:",label,flush=True)
-                if manual or self.meta("warned_error")!=label:
-                    if await self.say("⚠️ Источник тендеров недоступен: "+label+". Это не означает, что закупок нет. Следующий автоматический запрос через 6 часов."):
-                        self.put("warned_error",label)
 
     async def loop(self):
         while True:
             try:
-                if self.meta("paused")!="1" and time.time()-float(self.meta("last_attempt","0"))>=INTERVAL:
+                if self.meta("paused")!="1" and (self.meta("filter_version")!="2" and time.time()-float(self.meta("last_attempt","0"))>=300 or time.time()-float(self.meta("last_attempt","0"))>=INTERVAL):
                     await self.run_scan()
             except Exception as error:
                 print("TENDER LOOP ERROR:",type(error).__name__,flush=True)
@@ -178,14 +230,18 @@ class TenderMonitor:
         if text=="🏆 Тендеры":
             cmd="/tenders"
         if cmd=="/tenders":
-            last=self.meta("last_success")
-            stamp=dt.datetime.fromtimestamp(float(last),MSK).strftime("%d.%m %H:%M МСК") if last else "ещё нет"
-            await self.say("🏆 Тендеры — Москва и МО\n500 000–20 000 000 ₽; асфальтирование, благоустройство, ямочный ремонт.\n"
-                "Источник: GenTender (данные ЕИС, 44-ФЗ, 223-ФЗ, малые закупки). Частные коммерческие закупки вне этих источников пока не подключены. Каталог обновляется ежедневно.\n"
-                f"Автопоиск: {'пауза' if self.meta('paused')=='1' else 'каждые 6 часов'}\nПоследняя успешная проверка: {stamp}\n"
-                f"Ошибка: {self.meta('error') or 'нет'}\n"
-                "/tender_scan — проверить сейчас\n/tender_pause — пауза\n/tender_resume — включить\n"
-                "/tender_calc — предварительный расчёт расходов\nЕИС: https://zakupki.gov.ru/epz/main/public/home.html")
+            page=1
+            if len(text.split())>1 and text.split()[1].isdigit():
+                page=min(10000,int(text.split()[1]))
+            body,page,total=self.catalog_page(page)
+            await self.say(body+f"\n\nСтраницы: /tenders {max(1,page-1)} | /tenders {min(total,page+1)}\n/tender_scan — обновить каталог\n/tender_area — изменить приоритет районов\n/tender_calc — расчёт расходов\n/tender_pause — пауза · /tender_resume — включить")
+        elif cmd=="/tender_area":
+            area=text.partition(" ")[2].strip()[:180]
+            if not area:
+                await self.say("Текущий приоритет: "+(self.meta("area") or "ЮВАО и ближний юго-восток МО")+"\nФормат: /tender_area Люберцы, Котельники\nСброс: /tender_area default")
+            else:
+                self.put("area","" if area=="default" else area)
+                await self.say("Приоритет сохранён. /tenders — открыть каталог. Районы определяются по названию закупки.")
         elif cmd=="/tender_scan":
             if self.lock.locked() or (self.task and not self.task.done()):
                 await self.say("Поиск уже выполняется.")
@@ -193,7 +249,7 @@ class TenderMonitor:
                 await self.say("Повторная проверка доступна не чаще раза в 5 минут.")
             else:
                 self.task=asyncio.create_task(self.run_scan(True))
-                await self.say("Поиск тендеров запущен.")
+                await self.say("Обновление каталога запущено. Результаты появятся только при открытии /tenders.")
         elif cmd=="/tender_pause":
             self.put("paused",1)
             await self.say("Автоматический поиск поставлен на паузу.")
