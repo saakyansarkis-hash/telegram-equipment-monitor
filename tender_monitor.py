@@ -140,9 +140,10 @@ def estimate(workers,days,asphalt,stone,sand,diesel):
     return {"Рабочие":w*d*10000,"Асфальт":a*6000,"Щебень":st*3000,"Песок":sa*900,"Дизель":f*85,"Лизинг":Decimal(360000)*d/30}
 
 class TenderMonitor:
-    def __init__(self,path,reply):
+    def __init__(self,path,reply,view=None):
         self.db=sqlite3.connect(path)
         self.reply=reply
+        self.view=view
         self.lock=asyncio.Lock()
         self.task=None
         self.db.execute("CREATE TABLE IF NOT EXISTS tender_items (id TEXT PRIMARY KEY, payload TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0)")
@@ -175,7 +176,7 @@ class TenderMonitor:
 
     def catalog_page(self,page=1):
         items=self.catalog()
-        total=max(1,(len(items)+2)//3)
+        total=max(1,(len(items)+1)//2)
         page=max(1,min(page,total))
         last=self.meta("last_success")
         stamp=dt.datetime.fromtimestamp(float(last),MSK).strftime("%d.%m %H:%M МСК") if last else "ещё нет"
@@ -191,15 +192,31 @@ class TenderMonitor:
         if self.lock.locked():
             header+="\n⏳ Идёт обновление. Нажми «Показать каталог» позже."
         cards=[]
-        for item in items[(page-1)*3:page*3]:
+        for item in items[(page-1)*2:page*2]:
             cards.append("📍 "+geo(item,self.meta("area"))[1]+"\n"+format_item(item))
         return header+"\n\n"+("\n\n".join(cards) or "Подходящих закупок в каталоге пока нет.")+"\n\nИсточник: GenTender (ЕИС и малые закупки). Частные торги вне источника не подключены.",page,total
+
+    async def show_catalog(self,page=1,message_id=None):
+        body,page,total=self.catalog_page(page)
+        body+="\n\n/tender_area — изменить приоритет районов\n/tender_calc — расчёт расходов\n/tender_scan — обновить данные"
+        if self.view:
+            buttons=[]
+            if page>1:
+                buttons.append({"text":"◀️ Назад","callback_data":f"tender:{page-1}"})
+            if page<total:
+                buttons.append({"text":"Вперёд ▶️","callback_data":f"tender:{page+1}"})
+            keyboard=[buttons] if buttons else []
+            keyboard.append([{"text":"🔄 Показать каталог","callback_data":f"tender:{page}"}])
+            await asyncio.to_thread(self.view,body,keyboard,message_id)
+        else:
+            await self.say(body+f"\nСтраницы: /tenders {max(1,page-1)} | /tenders {min(total,page+1)}")
 
     async def run_scan(self,manual=False):
         if self.lock.locked():
             return
         async with self.lock:
             self.put("last_attempt",time.time())
+            self.put("refresh_version","2")
             try:
                 items,truncated=await asyncio.to_thread(scan)
                 # Atomic refresh; on failure keep previous snapshot. No unsolicited messages.
@@ -218,7 +235,7 @@ class TenderMonitor:
     async def loop(self):
         while True:
             try:
-                if self.meta("paused")!="1" and (self.meta("filter_version")!="2" and time.time()-float(self.meta("last_attempt","0"))>=300 or time.time()-float(self.meta("last_attempt","0"))>=INTERVAL):
+                if self.meta("paused")!="1" and (self.meta("refresh_version")!="2" or time.time()-float(self.meta("last_attempt","0"))>=INTERVAL):
                     await self.run_scan()
             except Exception as error:
                 print("TENDER LOOP ERROR:",type(error).__name__,flush=True)
@@ -233,8 +250,7 @@ class TenderMonitor:
             page=1
             if len(text.split())>1 and text.split()[1].isdigit():
                 page=min(10000,int(text.split()[1]))
-            body,page,total=self.catalog_page(page)
-            await self.say(body+f"\n\nСтраницы: /tenders {max(1,page-1)} | /tenders {min(total,page+1)}\n/tender_scan — обновить каталог\n/tender_area — изменить приоритет районов\n/tender_calc — расчёт расходов\n/tender_pause — пауза · /tender_resume — включить")
+            await self.show_catalog(page)
         elif cmd=="/tender_area":
             area=text.partition(" ")[2].strip()[:180]
             if not area:
