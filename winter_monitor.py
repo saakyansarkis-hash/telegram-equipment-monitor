@@ -122,6 +122,57 @@ def dump_rejection(text):
     # Buying construction sand for self-pickup is not a disposal facility.
     return bool(BUY_SAND.search(t) and not re.search(r"\b(?:отвал\w*|полигон\w*|пункт\s+приема|площадк\w*\s+приема|принимаем|приемка)\b",t))
 
+# Work-site addresses only: use street + house, never send a full lead or phone to Maps.
+_STREET_KIND=r"(?:улица|ул\.?|проезд|пр[- ]?д\.?|проспект|пр[- ]?т\.?|шоссе|ш\.?|переулок|пер\.?|бульвар|бул\.?|наб(?:ережная)?\.?|площадь|пл\.?|тупик|аллея)"
+_NAME_WORD=r"(?:[А-Яа-яЁё][А-Яа-яЁё-]{1,39}|\d{1,2}[- ]?(?:я|й|ая|ый|ой))"
+_HOUSE=r"(?:\s*(?:дом|д\.?|владение|вл\.?)\s*)?\d{1,4}(?:/\d{1,4})?(?:[А-Яа-яЁё](?![А-Яа-яЁё0-9]))?"
+# Compact building suffixes such as 9с1 and 12к2 are valid.
+_BUILDING=r"(?:[ \t]*,?[ \t]*(?:строение|стр\.?|с\.?|корпус|корп\.?|к\.?)\s*\d{1,3}[А-Яа-яЁё]?(?![\w])){0,2}"
+_NUMBER=r"[ \t]*,?[ \t]*"+_HOUSE+_BUILDING+r"(?![\w])"
+_PREFIX_STREET=re.compile(r"(?<!\w)"+_STREET_KIND+r"\s+(?:"+_NAME_WORD+r"\s+){0,3}"+_NAME_WORD+_NUMBER,re.I)
+# For suffix streets, match names with an uppercase initial or numbered ordinal.
+_SUFFIX_WORD=r"(?:[А-ЯЁ][а-яёА-ЯЁ-]{1,39}|\d{1,2}[- ]?(?:я|й|ая|ый|ой))"
+_SUFFIX_STREET=re.compile(r"(?<!\w)(?:"+_SUFFIX_WORD+r"\s+){1,4}(?i:"+_STREET_KIND+_NUMBER+r")")
+_LABEL=re.compile(r"(?:^|[;.!?]\s*)\s*(?:адрес(?:\s+(?:объекта|работ|погрузки|выгрузки))?|место\s+работ|погрузка|выгрузка)\s*[:—-]?\s*",re.I)
+_LABEL_SUFFIX=re.compile(r"(?<!\w)(?:"+_NAME_WORD+r"\s+){1,4}"+_STREET_KIND+_NUMBER,re.I)
+_CITY=re.compile(r"(?:^|[,;]\s*)(?:(?:г(?:ород)?\.?\s+)([А-ЯЁ][а-яёА-ЯЁ-]+(?:\s+[А-ЯЁ][а-яёА-ЯЁ-]+)?)|(Москва|Люберцы|Котельники|Дзержинский|Лыткарино|Жуковский|Раменское|Балашиха|Реутов|Домодедово|Видное|Подольск|Химки|Красногорск|Одинцово|Мытищи|Королев|Королёв|Бронницы|Томилино|Красково|Островцы))\s*[, ]*$",re.I)
+
+def extract_work_addresses(text):
+    addresses=[]
+    seen=set()
+    for line in (text or "").splitlines():
+        # No cross-line match: avoids mistaking a phone, price or next sentence for a house.
+        label=_LABEL.search(line)
+        segment=line[label.end():] if label else line
+        matches=list(_PREFIX_STREET.finditer(segment))+list(_SUFFIX_STREET.finditer(segment))
+        if label:
+            # Lowercase street names are accepted after an explicit address label.
+            matches+=list(_LABEL_SUFFIX.finditer(segment))
+        for m in sorted(matches,key=lambda x:(x.start(),-(x.end()-x.start()))):
+            address=" ".join(m.group(0).strip(" ,").split())
+            # Remove leading city from a suffix match when separated explicitly;
+            # otherwise preserve source wording. Never assume a city from chat title.
+            city=_CITY.search(segment[:m.start()].strip())
+            if city:
+                address=(city.group(1) or city.group(2))+", "+address
+            if len(address)>160 or len(address)<5:
+                continue
+            key=address.casefold().replace("ё","е")
+            if any(key in old or old in key for old in seen):
+                continue
+            seen.add(key)
+            addresses.append(address)
+            if len(addresses)>=3:
+                return addresses
+    return addresses
+
+def yandex_map_url(address):
+    from urllib.parse import urlencode, quote
+    return "https://yandex.ru/maps/?"+urlencode({"text":address},quote_via=quote)
+
+def address_map_lines(text):
+    return "".join(f"📍 Адрес из заявки: {a}\n🗺 Яндекс Карты: {yandex_map_url(a)}\n" for a in extract_work_addresses(text))
+
 def day_key():
     return datetime.now(MSK).date().isoformat()
 
