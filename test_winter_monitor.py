@@ -97,6 +97,26 @@ class WinterTests(unittest.TestCase):
         for msg in accepted:
             self.assertTrue(relevant_order(msg),msg)
 
+    def test_address_map_links(self):
+        from winter_monitor import extract_work_addresses, yandex_map_url, address_map_lines
+        from urllib.parse import urlsplit, parse_qs
+        cases=(
+            ("На воскресенье нужен самосвал 15-20 кубов\nАдрес Новомещерский проезд дом 9 с1\nоплата безнал с ндс", "Новомещерский проезд дом 9 с1"),
+            ("Москва, ул. Ленина, д. 12, корп. 2", "Москва, ул. Ленина, д. 12, корп. 2"),
+            ("Адрес: новорязанское шоссе 15к2", "новорязанское шоссе 15к2"),
+            ("Погрузка: ул. Строителей 5", "ул. Строителей 5"),
+            ("Новомещерский проезд 9с1", "Новомещерский проезд 9с1"),
+        )
+        for msg,expected in cases:
+            self.assertEqual(extract_work_addresses(msg),[expected],msg)
+            url=yandex_map_url(expected)
+            self.assertEqual(urlsplit(url).netloc,"yandex.ru")
+            self.assertEqual(parse_qs(urlsplit(url).query)["text"],[expected])
+            self.assertIn(url,address_map_lines(msg))
+        self.assertEqual(extract_work_addresses("Нужен самосвал 20 кубов. Все расходы на проезд покрываем.\nТелефон: 89991234567"),[])
+        self.assertEqual(address_map_lines("Адрес уточнить по телефону"),"")
+        self.assertEqual(len(extract_work_addresses("Погрузка: ул. Строителей 5\nВыгрузка: ул. Ленина 12")),2)
+
     def test_storage(self):
         with tempfile.TemporaryDirectory() as path:
             filename = Path(path) / "monitor.db"
