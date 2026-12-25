@@ -19,7 +19,7 @@ from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.errors import FloodWaitError, UserAlreadyParticipantError
 from telethon.tl.functions.contacts import SearchRequest
-from winter_monitor import (MonitorState, winter_tags, winter_priority, CATEGORIES, MENU,
+from winter_monitor import (MonitorState, winter_tags, winter_priority, lead_rejection, dump_rejection, CATEGORIES, MENU,
     DISCOVERY_QUERIES, SOURCE_NAME, USERNAME, LONG, URGENT, OFFER, FOREIGN_ONLY, OUTSIDE, MSK, day_key)
 
 
@@ -2027,6 +2027,8 @@ def matching_source_title(title):
 
 def classify_dump(text):
     lower = normalize_text(text)
+    if dump_rejection(lower) or lead_rejection(lower):
+        return None
     materials = [name for name, pattern in DUMP_MATERIALS.items() if re.search(pattern, lower, re.I)]
     strong = bool(DUMP_RECEIVE_STRONG.search(lower))
     if not materials:
@@ -2596,6 +2598,10 @@ async def handler(event):
 
         if await notify_dump(event, text, chat_name, chat_username, username, original_person, direct_phone, explicit_contact):
             return
+        rejection = lead_rejection(text_lower)
+        if rejection or dump_rejection(text_lower):
+            print(f"REJECT_LEAD_QUALITY {rejection or 'material_purchase'} source={source_id}", flush=True)
+            return
         if tags and winter is None:
             return
 
@@ -2733,9 +2739,7 @@ async def handler(event):
             )
 
             if geo_status == "outside":
-                if not winter:
-                    return
-                geo_status = "unknown"
+                return
 
         else:
             lead_type = "🚜 ТЕХНИКА / МАТЕРИАЛ"
@@ -2744,11 +2748,9 @@ async def handler(event):
             )
 
             if geo_status == "outside":
-                if not winter:
-                    return
-                geo_status = "unknown"
+                return
 
-        if winter and not location_found and OUTSIDE.search(text_lower):
+        if OUTSIDE.search(text_lower):
             return
 
         print("Тип:", lead_type, flush=True)

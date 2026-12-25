@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from winter_monitor import MonitorState, winter_priority, winter_tags, OUTSIDE
+from winter_monitor import MonitorState, winter_priority, winter_tags, OUTSIDE, lead_rejection, dump_rejection
 
 class WinterTests(unittest.TestCase):
     def test_snow_no_phone(self):
@@ -33,6 +33,36 @@ class WinterTests(unittest.TestCase):
         self.assertFalse(winter_tags("Нужен кран 25 т на парковку"))
     def test_other_region(self):
         self.assertTrue(OUTSIDE.search("Нужны самосвалы, Тульская область"))
+    def test_owner_screenshot_false_positives(self):
+        cases=[
+            ("SHACMAN 6x4 440 л.с. — КДМ, кузов-самосвал из стали. Цена: 14 500 000 руб. В наличии: 3 единицы. С ЭПТС. Доставка по всей РФ, расчет лизинга.", "seller_ad"),
+            ("Ищу людей на объекты, Москва и МО. Смены от 5000 руб, расчет после смены, в руки или на карту. Демонтаж, мусор, подсобка.", "recruitment"),
+            ("Нужны запчасти АМТ / IVECO под заявку? Закроем быстро. Расходники, фильтры, двигатели. Самосвал.", "parts_or_repair"),
+            ("Список грузовой и спецтехники в наличии: самосвалы FAW J6P 6x6, 2026 г.в., 460 л.с., 13 700 000 руб.", "seller_ad"),
+            ("Компания ООО МЛК предлагает услуги спецтехники. В нашем распоряжении собственный парк техники: самосвалы, экскаваторы-погрузчики, дорожные катки.", "seller_ad"),
+            ("Москва и МО, Санкт-Петербург, Ленинградская обл. Требуется экскаватор негабаритный, мощный с гидромолотом Тверская область, поселения Гузятино. 3 мес.", "outside_region"),
+            ("Требуется экскаватор негабаритный с гидромолотом, Москва", "unsupported_excavator"),
+            ("Куплю самосвал HOWO", "equipment_purchase"),
+        ]
+        for message,reason in cases:
+            self.assertEqual(lead_rejection(message),reason,message)
+            self.assertIsNone(winter_priority(message),message)
+        self.assertTrue(dump_rejection("МСК\nКуплю песок и пескогрунт на самовывоз"))
+        self.assertFalse(dump_rejection("Принимаем асфальтовый бой, Люберцы"))
+    def test_real_customer_requests_preserved(self):
+        for message in (
+            "Нужны самосвалы 20 м3 на вывоз снега в Люберцах",
+            "Требуется экскаватор-погрузчик JCB на завтра, Котельники",
+            "Нужен мини-погрузчик на смену в Раменском",
+            "Нужно вывезти снег, Москва",
+            "Ищем подрядчика на асфальтирование дворов, Жуковский",
+            "Нужен каток 4 тонны на укладку асфальта",
+            "Принимаем грунт, полигон Люберцы",
+            "Куплю асфальтовую крошку, Москва",
+        ):
+            self.assertIsNone(lead_rejection(message),message)
+            self.assertFalse(dump_rejection(message),message)
+
     def test_storage(self):
         with tempfile.TemporaryDirectory() as path:
             filename = Path(path) / "monitor.db"

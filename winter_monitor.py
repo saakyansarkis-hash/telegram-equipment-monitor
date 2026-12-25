@@ -51,6 +51,51 @@ STRONG_OFFER = re.compile(r"\b(?:самосвал\w*|погрузчик\w*|эк�
 SOURCE_NAME = re.compile(r"(?:спецтех|спец[\s-]*тех|самосвал|погрузчик|строй|строител|снег|грунт|жкх|подряд|перевоз|неруд|благоустрой|диспетчер)", re.I)
 USERNAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
 
+# Hard exclusions apply before scoring, independently of demand-like ad wording.
+SELLER = re.compile(
+    r"\b(?:прода[ею]м?|продам|продажа|поставляем|поставщик|дилер|лизинг\s+от|расчет\s+лизинга|с\s+эптс)\b"
+    r"|\b(?:список|каталог|парк)\s+(?:грузов\w*\s+и\s+)?(?:спецтехник\w*|техник\w*|самосвал\w*|грузовик\w*)"
+    r"|\b(?:спецтехник\w*|техник\w*|самосвал\w*|грузовик\w*)\s+в\s+наличии\b"
+    r"|\bв\s+нашем\s+распоряжении\b|\bсобственн\w+\s+(?:автопарк|парк\s+(?:спец)?техник\w*)"
+    r"|\b(?:компания|ооо|ип)\b[^.!?\n]{0,100}\bпредлага(?:ет|ем)\b"
+    r"|\b(?:предлага(?:ю|ем|ет)|оказыва(?:ем|ет)|выполняем|предоставляем)\s+(?:услуг\w*|аренд\w*|спецтехник\w*|работ\w*)"
+    r"|\b(?:сдам|сдаю|сдаем)\s+в\s+аренду\b|\bдоставка\s+по\s+всей\s+(?:рф|россии)\b",re.I)
+PARTS = re.compile(
+    r"\b(?:запчаст\w*|автозапчаст\w*|комплектующ\w*|расходник\w*|рукав\w*\s+высок\w*\s+давлен\w*)\b"
+    r"|\b(?:ремонт|обслуживание|диагностика)\s+(?:двигател\w*|кпп|гидравлик\w*|спецтехник\w*)",re.I)
+RECRUIT = re.compile(
+    r"\b(?:ищ\w*|набира\w*|треб\w*|нуж\w*)\s+(?:(?:\d+|опытн\w*|подсобн\w*)\s+){0,3}(?:людей|человек|персонал\w*|рабоч\w*|разнорабоч\w*|подсобник\w*|водител\w*|машинист\w*|оператор\w*|дворник\w*)\b"
+    r"|\b(?:ваканси\w*|трудоустройств\w*|ищу\s+работу|набор\s+персонала)\b"
+    r"|\b(?:оплата|расчет)\s+после\s+смены\b.{0,100}\b(?:в\s+руки|на\s+карту|патент)\b",re.I|re.S)
+HEAVY_EXCAVATOR = re.compile(
+    r"\b(?:экскаватор\w*\s+(?:негабарит\w*|гусенич\w*|мощн\w*)|(?:негабарит\w*|гусенич\w*|мощн\w*)\s+экскаватор\w*)\b"
+    r"|\b(?:экскаватор\w*)\b.{0,70}\b(?:гидромолот\w*|гусенич\w*|негабарит\w*)\b",re.I|re.S)
+SALE_SPECS = re.compile(r"\b(?:19|20)\d{2}\s*г\s*\.?\s*в\b|\b\d{2,4}\s*л\s*\.?\s*с\b|\b(?:колесн\w*\s+формул\w*|п[- ]образн\w*\s+кузов|в\s+наличии\s*[:—-]?\s*\d+\s+единиц\w*)\b",re.I)
+PURCHASE_MACHINE = re.compile(r"\b(?:куплю|купим|купить|приобрет\w*|покупа\w*)\s+(?:\d+\s+)?(?:нов\w*\s+|б/у\s+)?(?:самосвал\w*|howo|хово|экскаватор\w*|погрузчик\w*|каток\w*|спецтехник\w*)\b",re.I)
+BUY_SAND = re.compile(r"\b(?:куплю|купим|покупаем|закупаем)\s+(?:чист\w*\s+)?(?:песок|пескогрунт\w*|щебен\w*|пгс)\b",re.I)
+EXTRA_OUTSIDE = re.compile(r"\b(?:миасс\w*|твер[ьи]|г[у]зятин\w*|тула|туле|калуг\w*|рязань|рязани|владимир(?:е|а)?)\b",re.I)
+
+def lead_rejection(text):
+    t=(text or "").casefold().replace("ё","е")
+    if OUTSIDE.search(t) or EXTRA_OUTSIDE.search(t):
+        return "outside_region"
+    if RECRUIT.search(t):
+        return "recruitment"
+    if PARTS.search(t):
+        return "parts_or_repair"
+    if SELLER.search(t) or (SALE_SPECS.search(t) and re.search(r"\b(?:цена|в\s+наличии|рестайлинг|эптс)\b",t)):
+        return "seller_ad"
+    if PURCHASE_MACHINE.search(t):
+        return "equipment_purchase"
+    if HEAVY_EXCAVATOR.search(t) and not re.search(PATTERNS["excavator"],t,re.I):
+        return "unsupported_excavator"
+    return None
+
+def dump_rejection(text):
+    t=(text or "").casefold().replace("ё","е")
+    # Buying construction sand for self-pickup is not a disposal facility.
+    return bool(BUY_SAND.search(t) and not re.search(r"\b(?:отвал\w*|полигон\w*|пункт\s+приема|площадк\w*\s+приема|принимаем|приемка)\b",t))
+
 def day_key():
     return datetime.now(MSK).date().isoformat()
 
@@ -66,6 +111,8 @@ def winter_tags(text):
     return tags
 
 def winter_priority(text, local=False, contact=False):
+    if lead_rejection(text):
+        return None
     tags = winter_tags(text)
     if not tags or STALE.search(text) or JOB.search(text):
         return None
