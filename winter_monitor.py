@@ -75,11 +75,37 @@ PURCHASE_MACHINE = re.compile(r"\b(?:куплю|купим|купить|прио
 BUY_SAND = re.compile(r"\b(?:куплю|купим|покупаем|закупаем)\s+(?:чист\w*\s+)?(?:песок|пескогрунт\w*|щебен\w*|пгс)\b",re.I)
 EXTRA_OUTSIDE = re.compile(r"\b(?:миасс\w*|твер[ьи]|г[у]зятин\w*|тула|туле|калуг\w*|рязань|рязани|владимир(?:е|а)?)\b",re.I)
 
+# Generic words such as shift, urgency, object or travel are never enough.
+PERSONNEL = re.compile(r"\b(?:нуж\w*|необходим\w*|треб\w*|ищ\w*|набира\w*|приглаша\w*)[\s:—-]+(?:(?:срочно|опытн\w*|\d+|один|одного|на\s+работу)\s+){0,4}(?:человек\w*|людей|курьер\w*|доставщик\w*|сотрудник\w*|грузчик\w*|комплектовщик\w*|упаковщик\w*|охранник\w*|продавец\w*|продавц\w*|менеджер\w*|повар\w*|уборщик\w*|дворник\w*|подсобник\w*|разнорабоч\w*|рабочи\w*)\b|\bкурьер\w*\b.{0,100}\b(?:смен\w*|зарплат\w*|выплат\w*)\b",re.I|re.S)
+MACHINE = re.compile(r"\b(?:самосвал\w*|howo|хово|тонар\w*|самик\w*|экскаватор[\s-]*погрузчик\w*|экс[\s-]*погрузчик\w*|jcb|дж[и]?с[и]?б[и]?|жсб|петушок|петушка|мини[\s-]*погрузчик\w*|bobcat|бобк[эеа]т\w*|мксм|миник\w*|виброкаток\w*|каток|катка|катком|катки)\b",re.I)
+ROAD = re.compile(r"\b(?:асфальтирован\w*|заасфальтиров\w*|благоустрой\w*|ямочн\w*\s+ремонт\w*|дорожн\w*\s+работ\w*|(?:укладк\w*|уложить)\s+(?:асфальт\w*|брусчатк\w*|плитк\w*)|(?:ремонт\w*|устройств\w*|строительств\w*|сделать|отремонтировать)\s+(?:дорожн\w*\s+покрыти\w*|дорог\w*|парковк\w*|тротуар\w*|основани\w*|асфальт\w*)|(?:установк\w*|установить|монтаж\w*|замен\w*)\s+(?:бордюр\w*|бортов\w*\s+кам\w*)|(?:демонтаж\w*|срезк\w*|фрезеровк\w*)\s+асфальт\w*|щебеночн\w*\s+основани\w*|песчан\w*\s+основани\w*)\b",re.I)
+EARTH = re.compile(r"\b(?:землян\w*\s+работ\w*|(?:разработк\w*|выемк\w*|вывоз\w*|вывезти|погрузк\w*|погрузить|замен\w*)\s+(?:строительн\w*\s+)?(?:грунт\w*|земл\w*|боя\b|бой\b)|(?:копк\w*|выкопать|рыть|разработать|отрыть)\s+(?:котлован\w*|транше\w*)|планировк\w*\s+(?:территори\w*|участк\w*|грунт\w*)|(?:отсыпк\w*|отсыпать)\s+(?:территори\w*|участ\w*|дорог\w*|площадк\w*)|обратн\w*\s+засыпк\w*|утилизац\w*\s+грунт\w*)\b",re.I)
+MATERIAL_ORDER = re.compile(r"\b(?:асфальт\w*\s+(?:крошк\w*|скол\w*|лом\w*|срез\w*|бой\b)|фрезерат\w*|лом\s+асфальт\w*|бой\s+асфальт\w*)\b",re.I)
+MATERIAL_DELIVERY = re.compile(r"\b(?:доставк\w*|доставить|привезти|привезет|перевезти|перевозк\w*)\b.{0,45}\b(?:пес\w*|щеб\w*|грунт\w*|асфальт\w*|пгс)\b|\b(?:пес\w*|щеб\w*|грунт\w*|асфальт\w*|пгс)\b.{0,45}\b(?:с\s+доставк\w*|доставить|привезти|перевезти)\b",re.I|re.S)
+SNOW_HAUL = re.compile(r"\b(?:вывоз\w*|вывезти|погруз\w*)\b.{0,60}\bснег\w*\b|\bснег\w*\b.{0,60}\b(?:вывоз\w*|вывезти|погруз\w*)\b",re.I|re.S)
+SNOW_SITE = re.compile(r"\b(?:механиз\w*|спецтехник\w*|трактор\w*|парковк\w*|склад\w*|промзон\w*|логистическ\w*\s+центр\w*|проезж\w*\s+част\w*|дорог\w*|дворов\w*\s+территори\w*|жкх|тц|жк)\b|\b\d[\d ]*\s*(?:м2|м²|кв\.?\s*м|га)\b",re.I)
+MANUAL_SNOW = re.compile(r"\b(?:ручн\w*|лопат\w*|дворник\w*|разнорабоч\w*|подсобник\w*|человек\w*|людей|на\s+руки|крыши|кровл\w*)\b",re.I)
+ORDER_INTENT = re.compile(r"\b(?:нуж\w*|необходим\w*|треб\w*|ищ\w*|надо|заказать|закажу|закажем|возьм\w*\s+в\s+аренду|арендовать|кто\s+(?:может|сможет|готов|свобод\w*|привезет|вывезет|доставит|возьмется|сделает)|есть\s+(?:работа|объем|заказ)|куплю|купим|покупаем|закупаем)\b",re.I)
+OPERATION = re.compile(r"\b(?:на\s+(?:смену|объект|завтра|сегодня|ночь|месяц\w*|недел\w*)|смена|рейс\w*|плечо|ставка|подача|работа\s+для)\b",re.I)
+
+def relevant_order(text):
+    t=(text or "").casefold().replace("ё","е")
+    if lead_rejection(t) or dump_rejection(t) or STALE.search(t):
+        return False
+    tags=winter_tags(t)
+    machine=bool(MACHINE.search(t) or "ambiguous" in tags)
+    snow=bool(SNOW_CONTEXT.search(t))
+    if snow and MANUAL_SNOW.search(t) and not (machine or SNOW_HAUL.search(t)):
+        return False
+    specific=bool(machine or ROAD.search(t) or EARTH.search(t) or MATERIAL_ORDER.search(t)
+                  or MATERIAL_DELIVERY.search(t) or (snow and (SNOW_HAUL.search(t) or ("snow" in tags and SNOW_SITE.search(t)))))
+    return specific and bool(ORDER_INTENT.search(t) or (machine and OPERATION.search(t)))
+
 def lead_rejection(text):
     t=(text or "").casefold().replace("ё","е")
     if OUTSIDE.search(t) or EXTRA_OUTSIDE.search(t):
         return "outside_region"
-    if RECRUIT.search(t):
+    if RECRUIT.search(t) or PERSONNEL.search(t):
         return "recruitment"
     if PARTS.search(t):
         return "parts_or_repair"
