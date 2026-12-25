@@ -19,7 +19,7 @@ from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.errors import FloodWaitError, UserAlreadyParticipantError
 from telethon.tl.functions.contacts import SearchRequest
-from winter_monitor import (MonitorState, winter_tags, winter_priority, lead_rejection, dump_rejection, CATEGORIES, MENU,
+from winter_monitor import (MonitorState, winter_tags, winter_priority, lead_rejection, dump_rejection, relevant_order, CATEGORIES, MENU,
     DISCOVERY_QUERIES, SOURCE_NAME, USERNAME, LONG, URGENT, OFFER, FOREIGN_ONLY, OUTSIDE, MSK, day_key)
 
 
@@ -697,8 +697,6 @@ work_words = [
     "ямочный ремонт",
     "внутриплощадочные дороги",
     "внутридворовые дороги",
-    "проезд",
-    "проезды",
     "парковка",
     "парковки",
     "стоянка",
@@ -747,7 +745,6 @@ work_words = [
     "демонтаж асфальта",
     "демонтаж покрытия",
     "демонтаж покрытий",
-    "демонтаж",
     "строительный бой",
     "вывоз боя",
     "утилизация грунта",
@@ -2602,6 +2599,9 @@ async def handler(event):
         if rejection or dump_rejection(text_lower):
             print(f"REJECT_LEAD_QUALITY {rejection or 'material_purchase'} source={source_id}", flush=True)
             return
+        if not relevant_order(text_lower):
+            print(f"REJECT_NO_SPECIFIC_ORDER source={source_id}", flush=True)
+            return
         if tags and winter is None:
             return
 
@@ -2809,7 +2809,9 @@ async def handler(event):
             score = winter_priority(text_lower, bool(find_pattern_labels(text_lower, LOCAL_GEO_PATTERNS)), bool(phone or tg_contact))[0]
             if not location_found and not (phone or tg_contact):
                 score = min(score, 6)
-        if score < (5 if winter else 7):
+        if not location_found:
+            score = min(score, 6)
+        if score < (5 if winter else (7 if location_found else 6)):
             print(f"REJECT: низкий приоритет {score}/10", flush=True)
             return
 
