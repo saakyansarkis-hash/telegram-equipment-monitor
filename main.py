@@ -19,7 +19,7 @@ from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.errors import FloodWaitError, UserAlreadyParticipantError
 from telethon.tl.functions.contacts import SearchRequest
-from winter_monitor import (MonitorState, winter_tags, winter_priority, lead_rejection, dump_rejection, relevant_order, CATEGORIES, MENU,
+from winter_monitor import (MonitorState, winter_tags, winter_priority, lead_rejection, dump_rejection, relevant_order, address_map_lines, CATEGORIES, MENU,
     DISCOVERY_QUERIES, SOURCE_NAME, USERNAME, LONG, URGENT, OFFER, FOREIGN_ONLY, OUTSIDE, MSK, day_key)
 
 
@@ -2080,6 +2080,7 @@ async def notify_dump(event, text, chat_name, chat_username, username, original_
         notice = (
             "♻️ ОТВАЛ / ПЛОЩАДКА ПРИЁМА\n"
             f"📍 Район: {', '.join(location)}\n"
+            f"{address_map_lines(text)}"
             f"🧱 Материалы: {', '.join(materials)}\n"
             f"💰 Указанная цена/условие: {rate.group(0) if rate else 'уточнить у площадки'}\n"
             f"📞 Контакт: {contact or 'ответить автору в исходной группе'}\n"
@@ -2941,6 +2942,7 @@ async def handler(event):
             + ("🚜 Категории: " + " / ".join(CATEGORIES[t] for t in tags if t in CATEGORIES) + "\n" if len(tags) > 1 else "")
             +
             f"📍 Район: {geo_line}\n"
+            f"{address_map_lines(text)}"
             f"📐 Объём/площадь: {area_or_volume}\n"
             f"💰 Бюджет/ставка: {price_line}\n"
             f"📞 Телефон: {phone or 'нет'}\n"
