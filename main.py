@@ -2027,7 +2027,7 @@ def matching_source_title(title):
 
 def classify_dump(text):
     lower = normalize_text(text)
-    if dump_rejection(lower) or lead_rejection(lower) in {"outside_region","recruitment","parts_or_repair","equipment_purchase","unsupported_excavator"}:
+    if dump_rejection(lower) or lead_rejection(lower):
         return None
     materials = [name for name, pattern in DUMP_MATERIALS.items() if re.search(pattern, lower, re.I)]
     strong = bool(DUMP_RECEIVE_STRONG.search(lower))
