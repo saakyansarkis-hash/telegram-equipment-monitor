@@ -116,6 +116,9 @@ LOCAL_LEAD_QUERIES = (
     "экскаватор погрузчик Котельники", "вывоз снега Люберцы",
     "мини погрузчик ЮВАО", "каток аренда Москва МО",
     "подряды Жуковский", "дорожные работы Подмосковье",
+    "дорожное строительство", "заказы асфальт", "заказы благоустройство",
+    "самосвалы МСК", "экскаватор погрузчик заявки", "каток заявки",
+    "вывоз снега Москва", "спецтехника Раменский округ",
 )
 LOCAL_SOURCE_TOPICS = ("спецтехника", "самосвалы", "вывоз снега", "строительные заказы", "благоустройство", "асфальтирование", "дорожные работы")
 REGIONAL_QUERIES = tuple(
@@ -2019,7 +2022,7 @@ DUMP_SOURCE = re.compile(r"\b(?:отвал\w*|полигон\w*|стро[йи][\
 def matching_source_title(title):
     normalized = normalize_text(title)
     return bool(SOURCE_NAME.search(title or "") or DUMP_SOURCE.search(normalized)
-                or re.search(r"вторичк|\bбой\b|карьер|перевалк|оссиг|стройотход|профсоюз\s+msk", normalized, re.I))
+                or re.search(r"вторичк|\bбой\b|карьер|перевалк|оссиг|стройотход|профсоюз\s+msk|асфальтирован|дорожн\w*\s+(?:работ|строительств)|ямочн\w*\s+ремонт", normalized, re.I))
 
 
 def classify_dump(text):
@@ -2263,7 +2266,14 @@ async def discover_public_sources():
                 query=REGIONAL_QUERIES[(regional_index//2) % len(REGIONAL_QUERIES)]
             monitor.set_setting("regional_discover_index", regional_index + 1)
         else:
-            query = DISCOVERY_QUERIES[(index // 4) % len(DISCOVERY_QUERIES)]
+            # Every second general slot focuses on lead-oriented local searches.
+            general_index=index//4
+            if general_index % 2 == 0:
+                local_index=int(monitor.setting("local_lead_index","0"))
+                query=LOCAL_LEAD_QUERIES[local_index % len(LOCAL_LEAD_QUERIES)]
+                monitor.set_setting("local_lead_index",local_index+1)
+            else:
+                query = DISCOVERY_QUERIES[(general_index // 2) % len(DISCOVERY_QUERIES)]
         monitor.set_setting("discover_next", now + 1800)
         monitor.set_setting("discover_index", index + 1)
         try:
@@ -3234,6 +3244,20 @@ async def main():
     }.items():
         if not source_paid(name,title):
             monitor.add_candidate(name,title,"public catalog regional")
+
+    # New public candidates from 2026-12-26. No claims of actual membership.
+    # https://tgden.com/ru/chat/birzha_podryadov
+    # https://t.me/highwaychat ; https://t.me/spectehnika_uslugi
+    for name,title,review_reason in (
+        ("birzha_podryadov","Биржа Подрядов | Заказы • Исполнители • Сотрудничество",""),
+        ("highwaychat","Дороги | чат и доска объявлений дорожного строительства","Проверить правила и условия бесплатного просмотра заказов"),
+        ("spectehnika_uslugi","Спецтехника | аренда | услуги | работа для спецтехники","В описании указано вступление через администратора"),
+    ):
+        if source_paid(name,title):
+            continue
+        monitor.add_candidate(name,title,"public catalog regional")
+        if review_reason and not monitor.db.execute("SELECT 1 FROM source_review WHERE username=?",(name,)).fetchone() and not monitor.db.execute("SELECT 1 FROM sources WHERE username=? AND visible=1",(name,)).fetchone():
+            review_source(name,title,"approval",review_reason)
 
     # Даём Telegram немного времени обновить список диалогов после вступления.
     if join_report["joined"]:
