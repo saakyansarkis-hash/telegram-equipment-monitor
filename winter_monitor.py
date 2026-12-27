@@ -101,6 +101,39 @@ def relevant_order(text):
                   or MATERIAL_DELIVERY.search(t) or (snow and (SNOW_HAUL.search(t) or ("snow" in tags and SNOW_SITE.search(t)))))
     return specific and bool(ORDER_INTENT.search(t) or (machine and OPERATION.search(t)))
 
+# Provider intent overrides demand-like advertising questions ("Нужна техника?").
+# Do not block a customer merely for mentioning "услуги", "цена" or "звоните".
+PROVIDER_DIRECT = re.compile(
+    r"\b(?:мы\s+)?к\s+вашим\s+услугам\b"
+    r"|\b(?:звоните|пишите|обращайтесь)\s*(?:[,!—-]\s*)?(?:и\s+)?(?:заказывайте|бронируйте|оформляйте\s+заказ)\b"
+    r"|\b(?:заказывайте|закажите|бронируйте)\s+(?:у\s+нас|нашу\s+техник\w*|спецтехник\w*|самосвал\w*|услуг\w*)"
+    r"|\b(?:предоставим|предоставляем|предоставляет|предложим|предлагает|предлагаем|окажем)\s+(?:в\s+аренду\s+)?(?:спецтехник\w*|техник\w*|самосвал\w*|экскаватор\w*|погрузчик\w*|каток\w*|услуг\w*)"
+    r"|\b(?:сдаем|сдаю|сдам|сдает)\s+(?:свою\s+|нашу\s+)?(?:спецтехник\w*|самосвал\w*|экскаватор\w*|погрузчик\w*|каток\w*|катк\w*)"
+    r"|\b(?:наш|нашем|нашего)\s+(?:парк\s+техник\w*|автопарк\w*)"
+    r"|\b(?:принимаем|принимаю)\s+заказы\s+на\s+(?:аренд\w*|услуг\w*|асфальтирован\w*|благоустрой\w*|вывоз\w*)",
+    re.I,
+)
+PROVIDER_CUES = (
+    re.compile(r"\b(?:оперативн\w*|быстр\w*|своевременн\w*)\s+подач\w*\s+(?:спец)?техник\w*",re.I),
+    re.compile(r"\b(?:доступн\w*|выгодн\w*|низк\w*|лучш\w*|конкурентн\w*)\s+(?:цен\w*|тариф\w*)",re.I),
+    re.compile(r"\b(?:работаем|обслуживаем|выезжаем)\s+(?:по|в|с|на|от)\b",re.I),
+    re.compile(r"\b(?:надежн\w*|исправн\w*|современн\w*)\s+(?:спец)?техник\w*",re.I),
+    re.compile(r"\b(?:индивидуальн\w*\s+подход|гаранти\w*\s+качеств\w*|без\s+посредник\w*|любая\s+форма\s+оплат\w*)\b",re.I),
+    re.compile(r"\b(?:звоните|обращайтесь|заказывайте|бронируйте)\b",re.I),
+)
+PROVIDER_QUESTION = re.compile(r"\b(?:нуж\w*|ищете|требуется|необходим\w*)\s+(?:[а-я0-9-]+\s+){0,3}(?:спецтехник\w*|техник\w*|самосвал\w*|экскаватор\w*|погрузчик\w*|каток\w*|услуг\w*)\s*[?!]",re.I)
+PROVIDER_SERVICE = re.compile(r"\b(?:услуг\w*\s+спецтехник\w*|аренд\w*\s+(?:спецтехник\w*|самосвал\w*|экскаватор\w*|погрузчик\w*)|асфальтирован\w*|благоустрой\w*)\b",re.I)
+
+def provider_advertisement(text):
+    t=(text or "").casefold().replace("ё","е")
+    if PROVIDER_DIRECT.search(t):
+        return True
+    # A sales slogan plus a second independent promotional signal, or three
+    # promotional signals in a service ad, is stronger than an isolated question.
+    cues=sum(bool(p.search(t)) for p in PROVIDER_CUES)
+    return bool((PROVIDER_QUESTION.search(t) and cues>=2) or
+                (PROVIDER_SERVICE.search(t) and cues>=3))
+
 def lead_rejection(text):
     t=(text or "").casefold().replace("ё","е")
     if OUTSIDE.search(t) or EXTRA_OUTSIDE.search(t):
@@ -109,7 +142,7 @@ def lead_rejection(text):
         return "recruitment"
     if PARTS.search(t):
         return "parts_or_repair"
-    if SELLER.search(t) or (SALE_SPECS.search(t) and re.search(r"\b(?:цена|в\s+наличии|рестайлинг|эптс)\b",t)):
+    if provider_advertisement(t) or SELLER.search(t) or (SALE_SPECS.search(t) and re.search(r"\b(?:цена|в\s+наличии|рестайлинг|эптс)\b",t)):
         return "seller_ad"
     if PURCHASE_MACHINE.search(t):
         return "equipment_purchase"
