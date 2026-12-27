@@ -19,6 +19,9 @@ from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.errors import FloodWaitError, UserAlreadyParticipantError
 from telethon.tl.functions.contacts import SearchRequest
+from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
+from telethon.tl.types import ChatInvite, ChatInviteAlready
+import sqlite3
 from winter_monitor import (MonitorState, winter_tags, winter_priority, lead_rejection, dump_rejection, relevant_order, address_map_lines, CATEGORIES, MENU,
     DISCOVERY_QUERIES, SOURCE_NAME, USERNAME, LONG, URGENT, OFFER, FOREIGN_ONLY, OUTSIDE, MSK, day_key)
 
@@ -1701,7 +1704,7 @@ ALL_STREAM_MENU = (
     "❄️ Уборка, погрузка и вывоз снега • Земляные и дорожные работы\n\n"
     "📋 Все заявки — последние 15 за 7 дней.\n"
     "♻️ Отвалы и приём — отдельные уведомления о площадках в ЮВАО и ближнем МО.\n"
-    "📡 Группы — подключённые источники.\n"
+    "📡 Группы — подключённые источники. /invites — очередь приглашений.\n"
     "🔍 Найти группы — поиск новых источников.\n"
     "📊 Статистика — результаты мониторинга.\n"
     "📢 Рассылка — ручная отправка рекламы в разрешённые группы.\n"
@@ -2176,6 +2179,128 @@ def pending_candidates(page=1):
     return expansion_text() + "\n\n" + "\n".join(f"• {r['title']} — https://t.me/{r['username']}" for r in rows) + f"\n/groups {page+1} — далее; /verify — ручная проверка."
 
 
+# Explicit owner-supplied invitations; access tokens are stored only in Railway.
+# No history crawl, payment, approval bypass or posting is performed.
+INVITE_ENV="OWNER_MONITOR_INVITES"
+INVITE_RESTRICTED=re.compile(r"(?:запрещ\w*|нельзя|не\s+разреш\w*).{0,70}(?:бот\w*|мониторинг\w*|пересыл\w*|копирован\w*|сбор\s+данных)|(?:бот\w*|мониторинг\w*|пересыл\w*|копирован\w*).{0,50}(?:запрещ\w*|нельзя)|платн\w*\s+(?:вступлен\w*|доступ\w*|подписк\w*)",re.I|re.S)
+
+def owner_invites():
+    try:
+        raw=json.loads(os.getenv(INVITE_ENV,"[]"))
+        if not isinstance(raw,list) or len(raw)>100:
+            return {}
+        result={}
+        for pair in raw:
+            if not isinstance(pair,list) or len(pair)!=2:
+                continue
+            label,token=pair
+            if not isinstance(label,str) or not isinstance(token,str) or not re.fullmatch(r"[A-Za-z0-9_-]{10,100}",token):
+                continue
+            key=hashlib.sha256(token.encode()).hexdigest()
+            result[key]=(label[:100],token)
+        return result
+    except (ValueError,TypeError):
+        return {}
+
+def invite_queue_init():
+    with monitor.db:
+        monitor.db.execute("""CREATE TABLE IF NOT EXISTS owner_invites (
+            key TEXT PRIMARY KEY, label TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL)""")
+        for key,(label,token) in owner_invites().items():
+            monitor.db.execute("INSERT OR IGNORE INTO owner_invites VALUES(?,?,?,?)",(key,label,"pending",""))
+        # Interrupted attempts require review instead of blindly trying again.
+        monitor.db.execute("UPDATE owner_invites SET state='manual',reason='Прервано: проверь членство вручную' WHERE state='checking'")
+
+def linked_monitor_account():
+    if MONITOR_ACCOUNT_ID is None or str(MONITOR_ACCOUNT_ID)==str(bot_chat_id):
+        return False
+    path=DATA_DIR / "account_ads.sqlite3"
+    if not path.is_file():
+        return False
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro",uri=True,timeout=3) as db:
+            row=db.execute("SELECT session_id FROM account_binding WHERE owner_id=?",(str(bot_chat_id),)).fetchone()
+        return bool(row and row[0]==str(MONITOR_ACCOUNT_ID))
+    except sqlite3.Error:
+        return False
+
+def invite_state(key,state,reason=""):
+    with monitor.db:
+        monitor.db.execute("UPDATE owner_invites SET state=?,reason=? WHERE key=?",(state,reason[:160],key))
+
+def invite_status(page=1):
+    rows=monitor.db.execute("SELECT label,state,reason FROM owner_invites ORDER BY rowid").fetchall()
+    labels={"pending":"В очереди","checking":"Проверяется","joined":"Вступили","already":"Уже участник","manual":"Вручную","skipped":"Пропущено"}
+    counts={state:sum(r["state"]==state for r in rows) for state in labels}
+    header="📡 Приглашения владельца: "+str(len(rows))+"\n"+"\n".join(f"{label}: {counts[state]}" for state,label in labels.items())
+    if not linked_monitor_account():
+        header+="\n⚠️ Второй аккаунт не подтверждён: /account_pair"
+    if monitor.setting("invite_paused")=="1":
+        header+="\nОчередь на паузе."
+    if monitor.setting("expand_blocked"):
+        header+="\nВступление остановлено ограничением Telegram."
+    page=max(1,min(page,max(1,(len(rows)+11)//12)))
+    body="\n".join(f"• {r['label']} — {labels.get(r['state'],r['state'])}"+(f" ({r['reason']})" if r["reason"] else "") for r in rows[(page-1)*12:page*12])
+    return header+"\n\n"+body+f"\n\n/invites {page+1} — далее\n/invite_pause — пауза · /invite_resume — продолжить"
+
+async def process_owner_invites():
+    # Share the existing public expansion budget and all existing cooldowns.
+    async with discovery_lock:
+        if not linked_monitor_account() or monitor.setting("invite_paused")=="1" or monitor.setting("expand_blocked",""):
+            return
+        now=time.time()
+        if now<max(float(monitor.setting(k,"0")) for k in ("expand_next","join_not_before","api_not_before")):
+            return
+        links=owner_invites()
+        row=next((r for r in monitor.db.execute("SELECT key,label FROM owner_invites WHERE state='pending' ORDER BY rowid") if r["key"] in links),None)
+        if not row:
+            return
+        key=row["key"]
+        token=links[key][1]
+        monitor.set_setting("expand_next",now+EXPAND_INTERVAL)
+        invite_state(key,"checking")
+        try:
+            preview=await client(CheckChatInviteRequest(token),flood_sleep_threshold=0)
+            if isinstance(preview,ChatInviteAlready):
+                invite_state(key,"already")
+                return
+            if not isinstance(preview,ChatInvite):
+                invite_state(key,"manual","Тип приглашения требует проверки")
+                return
+            title=getattr(preview,"title","") or row["label"]
+            about=getattr(preview,"about","") or ""
+            if getattr(preview,"broadcast",False) or not (getattr(preview,"megagroup",False) or not getattr(preview,"channel",False)):
+                invite_state(key,"skipped","Не группа")
+                return
+            if source_paid(None,title) or INVITE_RESTRICTED.search(title+"\n"+about) or getattr(preview,"subscription_pricing",None) or getattr(preview,"noforwards",False):
+                invite_state(key,"skipped","Платный или ограниченный доступ")
+                return
+            if getattr(preview,"request_needed",False):
+                invite_state(key,"manual","Одобрение администратора")
+                return
+            result=await client(ImportChatInviteRequest(token),flood_sleep_threshold=0)
+            chats=[x for x in getattr(result,"chats",[]) if not getattr(x,"left",False) and not getattr(x,"kicked",False)]
+            if chats:
+                invite_state(key,"joined")
+                await refresh_inventory()
+            else:
+                invite_state(key,"manual","Проверь членство в Telegram")
+        except UserAlreadyParticipantError:
+            invite_state(key,"already")
+        except FloodWaitError as error:
+            until=time.time()+max(int(error.seconds),1)
+            monitor.set_setting("api_not_before",until)
+            monitor.set_setting("join_not_before",until)
+            invite_state(key,"pending","Пауза по лимиту Telegram")
+        except Exception as error:
+            reason=type(error).__name__
+            if reason in {"ChannelsTooMuchError","UserRestrictedError","PeerFloodError","AuthKeyUnregisteredError","SessionRevokedError","PhoneNumberBannedError"}:
+                monitor.set_setting("expand_blocked",reason)
+            invite_state(key,"manual",reason)
+        finally:
+            # Never log a private invite token or the request/response body.
+            print("OWNER_INVITE: attempt finished",flush=True)
+
 async def expand_public_sources():
     # Only public, relevant groups. No joining private chats, solving challenges or sending ads.
     async with discovery_lock:
@@ -2303,6 +2428,7 @@ async def source_maintenance_loop():
             report = await discover_public_sources()
             if "Новых кандидатов:" in report:
                 print(report.replace("\n", " | "), flush=True)
+            await process_owner_invites()
             await expand_public_sources()
             now_msk = datetime.now(MSK)
             yesterday = (now_msk.date() - timedelta(days=1)).isoformat()
@@ -2330,6 +2456,12 @@ async def winter_command(text):
         page = min(1000, max(1, int(parts[1]))) if len(parts) == 2 and parts[1].isdigit() and len(parts[1]) <= 4 else 1
         response = pending_candidates(page) if command == "/groups" else (review_text(page) if command == "/verify" else monitor.active_text(page))
         await asyncio.to_thread(send_to_bot, response)
+    elif command == "/invites":
+        page=min(1000,int(parts[1])) if len(parts)==2 and parts[1].isdigit() and len(parts[1])<=4 else 1
+        await asyncio.to_thread(send_to_bot,invite_status(page))
+    elif command in {"/invite_pause","/invite_resume"}:
+        monitor.set_setting("invite_paused","1" if command=="/invite_pause" else "0")
+        await asyncio.to_thread(send_to_bot,"Очередь приглашений: "+("пауза" if command=="/invite_pause" else "включена. Ограничения Telegram сохранены."))
     elif command == "/dumps":
         await asyncio.to_thread(send_to_bot, dump_history_text())
     elif command == "/paid":
@@ -2429,6 +2561,10 @@ async def crm_bot_loop():
                     continue
                 if str(chat.get("id")) != str(bot_chat_id):
                     continue
+                if text.split(maxsplit=1) and text.split(maxsplit=1)[0].split("@")[0] in {"/invites","/invite_pause","/invite_resume"}:
+                    if chat.get("type")=="private" and str((message.get("from") or {}).get("id"))==str(bot_chat_id):
+                        await winter_command(text)
+                    continue
                 if tenders and chat.get("type") == "private" and str((message.get("from") or {}).get("id")) == str(bot_chat_id) and await tenders.handle(text):
                     if ads:
                         ads.draft = None
@@ -2521,6 +2657,8 @@ async def handler(event):
 
         if not chat:
             print("REJECT: не удалось определить чат", flush=True)
+            return
+        if getattr(chat,"noforwards",False) or getattr(event.message,"noforwards",False):
             return
 
         chat_name = (
@@ -3119,6 +3257,7 @@ async def main():
 
     me = await client.get_me()
     MONITOR_ACCOUNT_ID = me.id
+    invite_queue_init()
 
     if getattr(me, "bot", False):
         raise RuntimeError(
