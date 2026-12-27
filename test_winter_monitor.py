@@ -135,6 +135,34 @@ class WinterTests(unittest.TestCase):
         with patch.dict(os.environ,{"OWNER_MONITOR_INVITES":"invalid"}):
             self.assertEqual(ns["owner_invites"](),{})
 
+    def test_provider_intent_overrides_advertising_question(self):
+        from winter_monitor import lead_rejection, relevant_order, winter_priority
+        offers=(
+            "УСЛУГИ СПЕЦТЕХНИКИ! Нужна спецтехника? Мы к вашим услугам!\nМанипуляторы\nАвтокраны\nСамосвалы\nТракторы\nОперативная подача техники\nДоступные цены\nРаботаем с Лобни до Рогачево\nЗВОНИТЕ И ЗАКАЗЫВАЙТЕ!",
+            "Нужен самосвал? Предоставим технику с водителем.",
+            "Нужен экскаватор? Звоните и заказывайте.",
+            "Услуги спецтехники. Самосвалы. Оперативная подача техники. Выгодные цены. Работаем по Москве.",
+            "Нужна техника? Самосвалы, экскаваторы. Надежная техника, доступные цены.",
+            "Нужен каток? Сдаем катки, самосвалы, экскаваторы.",
+            "Асфальтирование. Принимаем заказы на благоустройство.",
+        )
+        for msg in offers:
+            self.assertEqual(lead_rejection(msg),"seller_ad",msg)
+            self.assertFalse(relevant_order(msg),msg)
+            self.assertIsNone(winter_priority(msg),msg)
+        orders=(
+            "Нужен самосвал? Есть кто свободный на вывоз снега в Люберцах? Звоните.",
+            "Нужна оперативная подача техники. Требуется самосвал на завтра.",
+            "Нужны услуги спецтехники: экскаватор-погрузчик на смену в Москве.",
+            "Нужен подрядчик на асфальтирование со своей техникой, без посредников.",
+            "Нужен самосвал в Лобне, оплата безнал. Пишите цену.",
+            "Кто может предоставить самосвал на вывоз грунта?",
+            "Нужен каток 4 тонны, звоните по заявке.",
+        )
+        for msg in orders:
+            self.assertIsNone(lead_rejection(msg),msg)
+            self.assertTrue(relevant_order(msg),msg)
+
     def test_storage(self):
         with tempfile.TemporaryDirectory() as path:
             filename = Path(path) / "monitor.db"
