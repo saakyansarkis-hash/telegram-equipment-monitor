@@ -117,6 +117,24 @@ class WinterTests(unittest.TestCase):
         self.assertEqual(address_map_lines("Адрес уточнить по телефону"),"")
         self.assertEqual(len(extract_work_addresses("Погрузка: ул. Строителей 5\nВыгрузка: ул. Ленина 12")),2)
 
+    def test_owner_invites_parser(self):
+        import ast, hashlib, json, os, re
+        from unittest.mock import patch
+        source=Path(__file__).with_name("main.py").read_text(encoding="utf-8")
+        tree=ast.parse(source)
+        nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="owner_invites"]
+        self.assertEqual(len(nodes),1)
+        ns={"os":os,"json":json,"re":re,"hashlib":hashlib,"INVITE_ENV":"OWNER_MONITOR_INVITES"}
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),"main.py","exec"),ns)
+        sample=[["Самосвал","dummy_token_A1"],["Повтор","dummy_token_A1"],["Каток","dummy_token_B2"],["bad","https://bad.example"]]
+        with patch.dict(os.environ,{"OWNER_MONITOR_INVITES":json.dumps(sample)}):
+            result=ns["owner_invites"]()
+            self.assertEqual(len(result),2)
+            self.assertTrue(all(len(k)==64 for k in result))
+            self.assertNotIn("dummy_token_A1",result)
+        with patch.dict(os.environ,{"OWNER_MONITOR_INVITES":"invalid"}):
+            self.assertEqual(ns["owner_invites"](),{})
+
     def test_storage(self):
         with tempfile.TemporaryDirectory() as path:
             filename = Path(path) / "monitor.db"
