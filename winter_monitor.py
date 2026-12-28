@@ -206,6 +206,109 @@ def yandex_map_url(address):
 def address_map_lines(text):
     return "".join(f"📍 Адрес из заявки: {a}\n🗺 Яндекс Карты: {yandex_map_url(a)}\n" for a in extract_work_addresses(text))
 
+# Recognise a conservative set of Moscow metro names. A bare name must
+# occupy its own line (or follow a location marker); ambiguous names require metro.
+METRO_NAMES = (
+    "Тушинская", "Сходненская", "Планерная", "Спартак", "Щукинская",
+    "Строгино", "Мякинино", "Волоколамская", "Митино", "Пятницкое шоссе",
+    "Речной вокзал", "Ховрино", "Беломорская", "Водный стадион", "Войковская",
+    "Сокол", "Аэропорт", "Динамо", "Белорусская", "Рижская", "ВДНХ",
+    "Ботанический сад", "Свиблово", "Бабушкинская", "Медведково",
+    "Алтуфьево", "Бибирево", "Отрадное", "Владыкино", "Петровско-Разумовская",
+    "Дмитровская", "Тимирязевская", "Савеловская", "Марьина Роща",
+    "Курская", "Бауманская", "Электрозаводская", "Семеновская",
+    "Партизанская", "Измайловская", "Первомайская", "Щелковская",
+    "Перово", "Новогиреево", "Новокосино", "Шоссе Энтузиастов", "Авиамоторная",
+    "Площадь Ильича", "Римская", "Таганская", "Марксистская", "Пролетарская",
+    "Волгоградский проспект", "Текстильщики", "Кузьминки", "Рязанский проспект",
+    "Выхино", "Лермонтовский проспект", "Жулебино", "Котельники", "Некрасовка",
+    "Лухмановская", "Улица Дмитриевского", "Косино", "Юго-Восточная", "Окская",
+    "Стахановская", "Нижегородская", "Печатники", "Волжская", "Люблино",
+    "Братиславская", "Марьино", "Борисово", "Шипиловская", "Зябликово",
+    "Красногвардейская", "Домодедовская", "Орехово", "Царицыно", "Кантемировская",
+    "Каширская", "Коломенская", "Технопарк", "Автозаводская", "Павелецкая",
+    "Нагатинская", "Нагорная", "Нахимовский проспект", "Севастопольская",
+    "Чертановская", "Южная", "Пражская", "Улица Академика Янгеля",
+    "Аннино", "Бульвар Дмитрия Донского", "Улица Старокачаловская",
+    "Ясенево", "Теплый Стан", "Коньково", "Беляево", "Калужская", "Новые Черемушки",
+    "Профсоюзная", "Академическая", "Ленинский проспект", "Октябрьская",
+    "Университет", "Проспект Вернадского", "Юго-Западная", "Тропарево",
+    "Румянцево", "Саларьево", "Филатов Луг", "Прокшино", "Ольховая",
+    "Рассказовка", "Новопеределкино", "Боровское шоссе", "Солнцево", "Говорово",
+    "Озерная", "Мичуринский проспект", "Раменки", "Ломоносовский проспект",
+    "Минская", "Парк Победы", "Кутузовская", "Фили", "Багратионовская",
+    "Филевский парк", "Пионерская", "Кунцевская", "Молодежная", "Крылатское",
+)
+_METRO_AMBIGUOUS = {"спартак","сокол","аэропорт","динамо","отрадное","фили","университет","южная","октябрьская","парк победы","технопарк","первомайская","академическая","минская","орехово","борисово","перово","люблино","марьино","царицыно","выхино","котельники","раменки","солнцево","строгино","митино","кузьминки","текстильщики","некрасовка"}
+def moscow_metro(text):
+    t=(text or "").casefold().replace("ё","е")
+    result=[]
+    for name in sorted(METRO_NAMES,key=len,reverse=True):
+        n=name.casefold().replace("ё","е")
+        p=re.escape(n).replace(r"\ ",r"[ \t]+")
+        explicit=re.search(r"(?<!\w)(?:метро|м\.)[ \t]*[«\"]?"+p+r"(?!\w)",t)
+        standalone=n not in _METRO_AMBIGUOUS and re.search(r"(?m)^[ \t]*(?:(?:адрес|район|место)[ \t]*[:—-]?[ \t]*)?[«\"]?"+p+r"[»\"]?[ \t]*[,.;]?[ \t]*$",t)
+        if explicit or standalone:
+            result.append("Москва, м. "+name)
+    return result[:3]
+
+# Capture payment mode and VAT separately from the numerical rate.
+_NONCASH=r"(?:безнал(?:ичн\w*)?(?:[ \t]+расчет\w*)?|б[ \t]*/?[ \t]*н|без[ \t]+нал(?:а|ичный[ \t]+расчет)?|по[ \t]+счету)"
+_CASH=r"(?:нал(?:ичными|ичн\w*|ом|а)?|наличный[ \t]+расчет)"
+def payment_label(text):
+    t=(text or "").casefold().replace("ё","е")
+    forms=[]
+    # Match the VAT qualifier immediately following a payment mode.
+    for m in re.finditer(r"(?<!\w)("+_NONCASH+r"|"+_CASH+r")(?!\w)(?:[ \t,;:—-]*(с[ \t]*ндс|без[ \t]*ндс|б[ \t]*/[ \t]*ндс|ндс)(?!\w))?",t):
+        if re.search(r"\b(?:не|без)\s*$",t[max(0,m.start()-8):m.start()]):
+            continue
+        mode=m.group(1)
+        vat=m.group(2) or ""
+        is_non=bool(re.fullmatch(_NONCASH,mode))
+        label="Безнал" if is_non else "Наличные"
+        if vat.startswith("без") or re.match(r"б\s*/",vat):
+            label+=" без НДС"
+        elif vat.startswith("с"):
+            label+=" с НДС"
+        elif vat=="ндс":
+            label+=" (НДС указан, уточнить)"
+        if label not in forms:
+            forms.append(label)
+    if forms:
+        return " / ".join(forms)
+    if re.search(r"\bбез\s+ндс\b|\bб\s*/\s*ндс\b",t):
+        return "Без НДС (форма не указана)"
+    if re.search(r"\bс\s+ндс\b",t):
+        return "С НДС (форма не указана)"
+    return ""
+
+def compact_lead_alert(priority,score,category,geo_line,text,area,price,phone,tg_contact,chat_name,term,message_link,metro=()):
+    lines=[f"{priority} · {score}/10",category]
+    if geo_line and geo_line!="не указан":
+        lines.append("📍 "+geo_line)
+    maps=address_map_lines(text).strip()
+    if maps:
+        lines.append(maps)
+    elif metro:
+        lines.append("🗺 Яндекс Карты: "+yandex_map_url(metro[0]))
+    payment=payment_label(text)
+    if price and price!="не указана":
+        lines.append("💰 Ставка: "+price)
+    if payment:
+        lines.append("💳 Оплата: "+payment)
+    if area and area!="не указан":
+        lines.append("📐 "+area)
+    if term and term!="уточнить":
+        lines.append("📅 "+term)
+    if phone:
+        lines.append("📞 "+phone)
+    if tg_contact:
+        lines.append("💬 "+tg_contact)
+    lines.extend(["","📝 "+text,"","📢 "+chat_name])
+    if message_link:
+        lines.append("🔗 "+message_link)
+    return "\n".join(lines)
+
 def day_key():
     return datetime.now(MSK).date().isoformat()
 
