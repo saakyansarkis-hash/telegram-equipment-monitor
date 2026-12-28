@@ -28,6 +28,7 @@ CATEGORIES = {
     "truck": "🚛 HOWO / САМОСВАЛ",
     "excavator": "🚜 ЭКСКАВАТОР-ПОГРУЗЧИК",
     "mini": "🚜 МИНИ-ПОГРУЗЧИК",
+    "roller": "🚧 КАТОК",
     "snow": "❄️ УБОРКА / ВЫВОЗ СНЕГА",
     "ambiguous": "❓ ПОГРУЗЧИК / ЭКСКАВАТОР — УТОЧНИТЬ ТИП",
 }
@@ -35,6 +36,7 @@ PATTERNS = {
     "truck": r"\b(?:самосвал\w*|howo|хово|тонар\w*|самик\w*|тр[её]хосник\w*|четыр[её]хосник\w*)\b",
     "excavator": r"\b(?:экскаватор[\s-]*погрузчик\w*|экс[\s-]*погрузчик\w*|jcb|дж[и]?с[и]?б[и]?|жсб|петушок|петушка)\b",
     "mini": r"\b(?:мини[\s-]*погрузчик\w*|bobcat|бобк[эеа]т\w*|мксм|миник\w*|skid[\s-]*steer)\b",
+    "roller": r"\b(?:виброкаток\w*|каток|катка|катком|катки|катков)\b",
     "snow": r"\b(?:снег\w*|снежн\w*|снегоубор\w*|снегопогруз\w*)\b.{0,60}\b(?:вывоз\w*|уборк\w*|чист\w*|расчист\w*|погруз\w*|убрат\w*|вывез\w*|чистит\w*|грузит\w*|утилиз\w*|убира\w*|таялк\w*)\b|\b(?:вывоз\w*|уборк\w*|чист\w*|расчист\w*|погруз\w*|убрат\w*|вывез\w*|чистит\w*|грузит\w*|утилиз\w*|убира\w*)\b.{0,60}\b(?:снег\w*|снежн\w*)\b|\bснегоубор\w*\b",
 }
 DEMAND = re.compile(r"\b(?:нуж\w*|надо|треб\w*|ищ\w*|закаж\w*|возьм\w*|заказ\w*|кто\s+(?:может|сможет|свободен|свободны|готов|выедет|выйдет|заберет|уберет|на\s+смену)|есть\s+(?:работа|объем|объём|заказ)|на\s+(?:смену|объект|завтра|сегодня)|выход\s+(?:сегодня|завтра)|работа\s+для)\b", re.I)
@@ -88,6 +90,34 @@ MANUAL_SNOW = re.compile(r"\b(?:ручн\w*|лопат\w*|дворник\w*|ра
 ORDER_INTENT = re.compile(r"\b(?:нуж\w*|необходим\w*|треб\w*|ищ\w*|надо|заказать|закажу|закажем|возьм\w*\s+в\s+аренду|арендовать|кто\s+(?:может|сможет|готов|свобод\w*|привезет|вывезет|доставит|возьмется|сделает)|есть\s+(?:работа|объем|заказ)|куплю|купим|покупаем|закупаем)\b",re.I)
 OPERATION = re.compile(r"\b(?:на\s+(?:смену|объект|завтра|сегодня|ночь|месяц\w*|недел\w*)|смена|рейс\w*|плечо|ставка|подача|работа\s+для)\b",re.I)
 
+# Dispatcher shorthand: accept concrete orders without "нужен" only with
+# independent operational details; generic rental advertising is not enough.
+DISPATCH_SIGNALS=(
+    re.compile(r"\b(?:завтра|сегодня|послезавтра|срочно|утром|вечером|ночью|понедельник|вторник|среду|четверг|пятницу|субботу|воскресенье)\b|\b\d{1,2}[.:]\d{2}\b|\b\d{1,2}[./]\d{1,2}\b",re.I),
+    re.compile(r"\b\d+(?:[.,]\d+)?\s*(?:час(?:а|ов)?|ч\b|смен\w*|рейс\w*|машин\w*|куб\w*|м[23²³]|тонн\w*|т\b|км\b)\b",re.I),
+    re.compile(r"\b(?:оплат\w*|безнал\w*|б\s*/?\s*н|ндс|наличными|ставка|расчет)\b|\b\d[\d ]{2,}\s*(?:руб\w*|₽|р\b)",re.I),
+    re.compile(r"\b(?:погрузить|вывезти|перевезти|загрузить|разгрузить|плечо|маршрут|погрузка|выгрузка|копать|разровнять|уплотнить)\b",re.I),
+)
+DISPATCH_HEADING=re.compile(r"(?m)^\s*(?:заявка|заказ|объект)\s*[:№—-]",re.I)
+DISPATCH_PROVIDER=re.compile(r"\b(?:свободн\w*|свободен|свободна|свободны|освободил\w*|освобожда\w*|аренда|услуги|сдается|сдаются|ищем\s+заказы|ищу\s+заказы|готов\w*\s+работать|от\s+\d+\s*(?:руб|р\b|₽))\b",re.I)
+def specific_work(text):
+    if ROAD.search(text):
+        return "дорожные работы / благоустройство"
+    if EARTH.search(text):
+        return "земляные работы"
+    return ""
+
+def dispatch_order(text):
+    t=(text or "").casefold().replace("ё","е")
+    if lead_rejection(t) or dump_rejection(t) or STALE.search(t) or OFFER.search(t) or STRONG_OFFER.search(t):
+        return False
+    if DISPATCH_PROVIDER.search(t) or (SNOW_CONTEXT.search(t) and MANUAL_SNOW.search(t)):
+        return False
+    if not (MACHINE.search(t) or specific_work(t) or SNOW_HAUL.search(t)):
+        return False
+    cues=sum(bool(p.search(t)) for p in DISPATCH_SIGNALS)
+    return cues>=2 or (cues>=1 and bool(DISPATCH_HEADING.search(t)))
+
 def relevant_order(text):
     t=(text or "").casefold().replace("ё","е")
     if lead_rejection(t) or dump_rejection(t) or STALE.search(t):
@@ -99,7 +129,7 @@ def relevant_order(text):
         return False
     specific=bool(machine or ROAD.search(t) or EARTH.search(t) or MATERIAL_ORDER.search(t)
                   or MATERIAL_DELIVERY.search(t) or (snow and (SNOW_HAUL.search(t) or ("snow" in tags and SNOW_SITE.search(t)))))
-    return specific and bool(ORDER_INTENT.search(t) or (machine and OPERATION.search(t)))
+    return specific and bool(ORDER_INTENT.search(t) or (machine and OPERATION.search(t)) or dispatch_order(t))
 
 # Provider intent overrides demand-like advertising questions ("Нужна техника?").
 # Do not block a customer merely for mentioning "услуги", "цена" or "звоните".
@@ -338,7 +368,7 @@ def winter_priority(text, local=False, contact=False):
     if FOREIGN_ONLY.search(text) and not any(x != "snow" for x in tags):
         return None
     demand = bool(DEMAND.search(text))
-    if not demand and not (URGENT.search(text) or LONG.search(text) or re.search(r"\b(?:смен\w*|рейс\w*|ставк\w*|объ[её]м\w*|подач\w*|объект\w*)\b", text, re.I)):
+    if not demand and not (dispatch_order(text) or URGENT.search(text) or LONG.search(text) or re.search(r"\b(?:смен\w*|рейс\w*|ставк\w*|объ[её]м\w*|подач\w*|объект\w*)\b", text, re.I)):
         return None
     score = 5 + int(demand) * 2 + int(local) + int(contact) + int(bool(URGENT.search(text))) + int(bool(LONG.search(text)))
     if "snow" in tags and len(tags) > 1:

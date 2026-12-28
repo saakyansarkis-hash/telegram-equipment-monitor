@@ -190,6 +190,32 @@ class WinterTests(unittest.TestCase):
         self.assertNotIn("не указан",alert)
         self.assertNotIn("Причина:",alert)
 
+    def test_short_dispatch_orders(self):
+        from winter_monitor import relevant_order,dispatch_order,winter_priority,specific_work
+        for message in (
+            "Самосвал 20 кубов, завтра, Люберцы, БН с НДС",
+            "Бобкэт 8 часов, 09:00, Котельники",
+            "JCB 8 часов, оплата безнал",
+            "Каток 4 тонны, завтра, Москва",
+            "Вывоз снега 100 м3, сегодня, Люберцы",
+            "Асфальтирование двора 500 м2, оплата безнал",
+            "Заявка: ремонт дороги, завтра",
+        ):
+            self.assertTrue(dispatch_order(message),message)
+            self.assertTrue(relevant_order(message),message)
+        self.assertIn("roller",winter_priority("Каток 4 тонны, завтра, Москва")[1])
+        self.assertEqual(specific_work("Необходимо уложить асфальт"),"дорожные работы / благоустройство")
+        for message in (
+            "Самосвал свободен завтра, 20 кубов, оплата безнал",
+            "Аренда самосвалов 20 кубов, завтра, оплата безнал",
+            "Самосвал 20 кубов",
+            "Нужна спецтехника? Мы к вашим услугам! Самосвал 20 кубов, завтра",
+            "Курьер сегодня 8 часов, оплата",
+            "Ручная уборка снега, 8 часов, оплата",
+            "Самосвал 20 кубов, завтра, Тверская область",
+        ):
+            self.assertFalse(dispatch_order(message),message)
+
     def test_storage(self):
         with tempfile.TemporaryDirectory() as path:
             filename = Path(path) / "monitor.db"
