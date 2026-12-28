@@ -18,7 +18,12 @@ MIN_PRICE=500000
 MAX_PRICE=20000000
 MSK=dt.timezone(dt.timedelta(hours=3))
 INTERVAL=3600*6
-QUERIES=("асфальтирование","благоустройство","ямочный ремонт","ремонт асфальтового покрытия")
+FILTER_VERSION="3"
+QUERIES=("асфальтирование","благоустройство","ямочный ремонт","ремонт асфальтового покрытия",
+         "ремонт автомобильных дорог","ремонт дорог","дорожное покрытие","асфальтобетонное покрытие",
+         "ремонт проездов","ремонт дворовых территорий","устройство тротуаров","ремонт тротуаров",
+         "устройство парковок","устройство проездов","устройство дорожного покрытия","устройство бортового камня",
+         "укладка тротуарной плитки","дорожные работы")
 REGIONS=("Москва","Московская область")
 API="https://gentender.ru/api/tenders/search"
 EIS="https://zakupki.gov.ru/epz/order/extendedsearch/results.html"
@@ -30,17 +35,33 @@ OTHER=re.compile(r"проектирован|проектн\w*\s+документ
 NEAR=re.compile(r"\b(?:ювао|юго[- ]восточн\w*|люберц\w*|котельник\w*|дзержинск\w*|лыткарин\w*|жуковск\w*|раменск\w*|островц\w*|томилин\w*|красков\w*|некрасовк\w*|капотн\w*|печатник\w*|люблин\w*|жулебин\w*|кузьмин\w*|марьин\w*)\b",re.I)
 ADJACENT=re.compile(r"\b(?:вао|юао|балаших\w*|реутов\w*|видн\w*|домодедов\w*|бронниц\w*|ленинск\w*)\b",re.I)
 
+ROAD_OBJECT=r"(?:автомобильн\w*\s+дорог\w*|дорог\w*|улично[- ]дорожн\w*\s+сет\w*|(?:внутридворов\w*|внутриквартальн\w*|внутриплощадочн\w*)\s+проезд\w*|проезд\w*|тротуар\w*|пешеходн\w*\s+дорож\w*|парков\w*\s+(?:площад\w*|мест\w*|карман\w*)|парковк\w*|автостоян\w*|дворов\w*\s+территор\w*|дорожн\w*\s+покрыти\w*|асфальтобетонн\w*\s+покрыти\w*|бортов\w*\s+кам\w*|бордюр\w*)"
+ROAD_WORK=re.compile(r"^(?:(?:капитальн\w*|текущ\w*|локальн\w*|выборочн\w*|комплексн\w*|частичн\w*)\s+)*(?:ремонт\w*|восстановлени\w*|устройств\w*|замен\w*|укладк\w*|переустройств\w*|обустройств\w*)\s+(?:(?:участк\w*|част\w*|существующ\w*|верхн\w*\s+сло\w*|покрыти\w*|элемент\w*)\s+){0,3}"+ROAD_OBJECT,re.I)
+PAVING=re.compile(r"^(?:(?:устройств\w*|укладк\w*|замен\w*|ремонт\w*)\s+(?:тротуарн\w*\s+плитк\w*|брусчатк\w*|щебеночн\w*\s+покрыти\w*)|дорожн\w*\s+работ\w*)",re.I)
+MAJOR=re.compile(r"строительств\w*\s+(?:мост\w*|эстакад\w*|тоннел\w*)|реконструкци\w*\s+(?:мост\w*|эстакад\w*|тоннел\w*)|ремонт\w*\s+(?:мост\w*|эстакад\w*|тоннел\w*)|светофор\w*|нанесени\w*\s+разметк\w*|установк\w*\s+дорожн\w*\s+знак\w*|ремонт\w*\s+сет\w*\s+(?:водо|тепло|газо)|аварийн\w*\s+дерев\w*",re.I)
+# Strong non-construction subject exclusions stay in place, including the
+# owner's previously rejected examples. Mixed improvement with planting is
+# allowed only if actual paving/road work is explicitly present.
+HARD_OTHER=re.compile(r"проектирован|проектн\w*\s+документац|изыскани|изыскательск|строительн\w+\s+контрол|авторск\w+\s+надзор|рукав\w*\s+высок|электрохимзащит",re.I)
+
 def category(title):
     subject=" ".join(title.casefold().replace("ё","е").split()).lstrip("«\" ")
     for _ in range(3):
         subject=PREFIX.sub("",subject,count=1).lstrip("«\" ")
     # Strictly reject service/design subjects and maintenance-only improvement.
     primary=subject[:220]
-    if OTHER.search(primary):
+    if HARD_OTHER.search(primary) or MAJOR.search(primary):
         return None
     if ASPHALT.search(subject):
-        return "Асфальтирование / ямочный ремонт"
+        return None if OTHER.search(primary) else "Асфальтирование / ямочный ремонт"
+    if ROAD_WORK.search(subject) or PAVING.search(subject):
+        return None if OTHER.search(primary) else "Ремонт дорог / проездов / покрытий"
     if LANDSCAPE.search(subject):
+        if OTHER.search(primary):
+            # Mixed landscaping is useful only with explicit physical paving.
+            tail=re.sub(r"^.*?благоустройств\w*","",subject,count=1)
+            if not re.search(r"асфальтирован\w*|ямочн\w*\s+ремонт\w*|укладк\w*\s+(?:асфальт\w*|брусчатк\w*|тротуарн\w*\s+плитк\w*)",tail):
+                return None
         return "Благоустройство"
     return None
 
@@ -330,6 +351,8 @@ class TenderMonitor:
                 "\nСортировка приблизительная, по названиям; адрес объекта проверяй в документации.")
         if self.meta("error"):
             header+="\n⚠️ Источник недоступен: "+self.meta("error")+"; показан сохранённый каталог."
+        if not items and self.hidden_count():
+            header+="\nСкрытые ранее закупки: "+str(self.hidden_count())+" (см. «Удалённые»)."
         if self.meta("truncated")=="1":
             header+="\n⚠️ Выдача источника ограничена."
         if self.lock.locked():
@@ -489,7 +512,7 @@ class TenderMonitor:
             return
         async with self.lock:
             self.put("last_attempt",time.time())
-            self.put("refresh_version","2")
+            self.put("refresh_version",FILTER_VERSION)
             try:
                 items,truncated=await asyncio.to_thread(scan)
                 # Atomic refresh; on failure keep previous snapshot. No unsolicited messages.
@@ -498,7 +521,7 @@ class TenderMonitor:
                     self.db.executemany("INSERT INTO tender_items(id,payload) VALUES(?,?)",
                         [(item["id"],json.dumps(item,ensure_ascii=False)) for item in items])
                     self.db.executemany("INSERT OR REPLACE INTO tender_meta VALUES(?,?)",
-                        [("last_success",str(time.time())),("error",""),("truncated","1" if truncated else "0"),("filter_version","2")])
+                        [("last_success",str(time.time())),("error",""),("truncated","1" if truncated else "0"),("filter_version",FILTER_VERSION)])
                 print("TENDER CATALOG:",len(items),flush=True)
             except Exception as error:
                 label=type(error).__name__+(" "+str(error.code) if hasattr(error,"code") else "")
@@ -508,7 +531,7 @@ class TenderMonitor:
     async def loop(self):
         while True:
             try:
-                if self.meta("paused")!="1" and (self.meta("refresh_version")!="2" or time.time()-float(self.meta("last_attempt","0"))>=INTERVAL):
+                if self.meta("paused")!="1" and (self.meta("refresh_version")!=FILTER_VERSION or time.time()-float(self.meta("last_attempt","0"))>=INTERVAL):
                     await self.run_scan()
             except Exception as error:
                 print("TENDER LOOP ERROR:",type(error).__name__,flush=True)
