@@ -22,7 +22,7 @@ from telethon.tl.functions.contacts import SearchRequest
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
 from telethon.tl.types import ChatInvite, ChatInviteAlready
 import sqlite3
-from winter_monitor import (moscow_metro, compact_lead_alert, MonitorState, winter_tags, winter_priority, lead_rejection, dump_rejection, relevant_order, address_map_lines, CATEGORIES, MENU,
+from winter_monitor import (moscow_metro, compact_lead_alert, dispatch_order, specific_work, ORDER_INTENT, MonitorState, winter_tags, winter_priority, lead_rejection, dump_rejection, relevant_order, address_map_lines, CATEGORIES, MENU,
     DISCOVERY_QUERIES, SOURCE_NAME, USERNAME, LONG, URGENT, OFFER, FOREIGN_ONLY, OUTSIDE, MSK, day_key)
 
 
@@ -2814,6 +2814,11 @@ async def handler(event):
         # КЛАССИФИКАЦИЯ
         # ----------------------------------------------------
         classification = classify_lead(text_lower)
+        dispatch = dispatch_order(text_lower)
+        concrete_work = specific_work(text_lower)
+        if concrete_work and not classification["work_found"]:
+            classification["work_found"].append(concrete_work)
+            classification["is_work_lead"] = True
         if winter:
             for tag in tags:
                 if tag == "snow":
@@ -2874,7 +2879,7 @@ async def handler(event):
             flush=True,
         )
 
-        if not request_found and not contract_found and not winter:
+        if not request_found and not contract_found and not winter and not dispatch and not ORDER_INTENT.search(text_lower):
             print(
                 "REJECT: нет признака заявки",
                 flush=True,
@@ -2963,7 +2968,12 @@ async def handler(event):
                 score = min(score, 6)
         if not location_found:
             score = min(score, 6)
-        if score < (5 if winter else (7 if location_found else 6)):
+        # A concrete, independently validated order may be worth checking even
+        # without the legacy keyword score. Keep rescued orders in the potential tier.
+        rescued = not winter and score < (7 if location_found else 6) and bool(concrete_work or dispatch)
+        if rescued:
+            score = 6
+        if score < (5 if winter or rescued else (7 if location_found else 6)):
             print(f"REJECT: низкий приоритет {score}/10", flush=True)
             return
 
