@@ -22,7 +22,7 @@ from telethon.tl.functions.contacts import SearchRequest
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
 from telethon.tl.types import ChatInvite, ChatInviteAlready
 import sqlite3
-from winter_monitor import (MonitorState, winter_tags, winter_priority, lead_rejection, dump_rejection, relevant_order, address_map_lines, CATEGORIES, MENU,
+from winter_monitor import (moscow_metro, compact_lead_alert, MonitorState, winter_tags, winter_priority, lead_rejection, dump_rejection, relevant_order, address_map_lines, CATEGORIES, MENU,
     DISCOVERY_QUERIES, SOURCE_NAME, USERNAME, LONG, URGENT, OFFER, FOREIGN_ONLY, OUTSIDE, MSK, day_key)
 
 
@@ -635,6 +635,9 @@ def analyze_geo_for_equipment(text):
 
 
 def analyze_geo_for_work(text):
+    metro_found = moscow_metro(text)
+    if metro_found:
+        return "allowed", metro_found
     local_found = find_pattern_labels(text, LOCAL_GEO_PATTERNS)
 
     if local_found:
@@ -3083,30 +3086,12 @@ async def handler(event):
             reason_parts.append("есть контакт")
         priority_reason = ", ".join(reason_parts[:3]) or "подходящая заявка"
 
-        alert = (
-            f"{priority}\n"
-            f"⭐ Приоритет: {score}/10\n\n"
-            f"🚧 Вид работ: {category}\n"
-            + ("🚜 Категории: " + " / ".join(CATEGORIES[t] for t in tags if t in CATEGORIES) + "\n" if len(tags) > 1 else "")
-            +
-            f"📍 Район: {geo_line}\n"
-            f"{address_map_lines(text)}"
-            f"📐 Объём/площадь: {area_or_volume}\n"
-            f"💰 Бюджет/ставка: {price_line}\n"
-            f"📞 Телефон: {phone or 'нет'}\n"
-            f"💬 Telegram: {tg_contact or 'ответить в исходном чате'}\n"
-            f"📢 Источник: {chat_name}\n"
-            f"📅 Срок: {'длительный' if LONG.search(text_lower) else ('срочно' if URGENT.search(text_lower) else 'уточнить')}\n\n"
-            f"📝 Текст заявки:\n{text}\n\n"
-            f"Причина: {priority_reason}"
+        alert = compact_lead_alert(
+            priority, score, category, geo_line, text, area_or_volume, price_line,
+            phone, tg_contact, chat_name,
+            "длительный" if LONG.search(text_lower) else ("срочно" if URGENT.search(text_lower) else "уточнить"),
+            message_link, metro=moscow_metro(text_lower),
         )
-
-        if message_link:
-            alert += (
-                "\n\n"
-                "🔗 Открыть оригинал:\n"
-                f"{message_link}"
-            )
 
         # ----------------------------------------------------
         # ОТПРАВКА

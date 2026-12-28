@@ -163,6 +163,33 @@ class WinterTests(unittest.TestCase):
             self.assertIsNone(lead_rejection(msg),msg)
             self.assertTrue(relevant_order(msg),msg)
 
+    def test_metro_payment_and_compact_alert(self):
+        from winter_monitor import moscow_metro, payment_label, compact_lead_alert
+        message="Заявка на завтра\nТушинская\nЭкскаватор погрузчик на смену\nПогрузить 3 машины\nБН с НДС"
+        self.assertEqual(moscow_metro(message),["Москва, м. Тушинская"])
+        self.assertEqual(moscow_metro("м. Рижская, на завтра"),["Москва, м. Рижская"])
+        self.assertEqual(moscow_metro("Университет"),[])
+        self.assertEqual(moscow_metro("Тушинская улица, дом 5"),[])
+        for msg,expected in (
+            ("БН с НДС","Безнал с НДС"),
+            ("безнал с ндс по сканам","Безнал с НДС"),
+            ("б/н без НДС","Безнал без НДС"),
+            ("оплата нал","Наличные"),
+            ("оплата наличными","Наличные"),
+            ("с НДС","С НДС (форма не указана)"),
+            ("без НДС","Без НДС (форма не указана)"),
+            ("б/н","Безнал"),
+            ("оплата не указана",""),
+        ):
+            self.assertEqual(payment_label(msg),expected,msg)
+        alert=compact_lead_alert("ХОРОШАЯ ЗАЯВКА",8,"Экскаватор-погрузчик","Москва, м. Тушинская",message,"не указан","не указана","","+user","Группа","срочно","https://t.me/example/1",moscow_metro(message))
+        self.assertIn("💳 Оплата: Безнал с НДС",alert)
+        self.assertIn("https://yandex.ru/maps/?text=",alert)
+        self.assertIn("Погрузить 3 машины",alert)
+        self.assertIn("https://t.me/example/1",alert)
+        self.assertNotIn("не указан",alert)
+        self.assertNotIn("Причина:",alert)
+
     def test_storage(self):
         with tempfile.TemporaryDirectory() as path:
             filename = Path(path) / "monitor.db"
