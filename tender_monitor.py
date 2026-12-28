@@ -21,7 +21,8 @@ INTERVAL=3600*6
 QUERIES=("асфальтирование","благоустройство","ямочный ремонт","ремонт асфальтового покрытия",
          "ремонт автомобильных дорог","ремонт дорог","дорожное покрытие","асфальтобетонное покрытие",
          "ремонт дворовых территорий","ремонт проездов","устройство тротуаров","ремонт тротуаров",
-         "дорожные работы","устройство парковки","бордюрный камень","дорожное полотно")
+         "дорожные работы","устройство парковки","бордюрный камень","дорожное полотно",
+         "укладка тротуарной плитки","устройство дорожного покрытия")
 REGIONS=("Москва","Московская область")
 API="https://gentender.ru/api/tenders/search"
 EIS="https://zakupki.gov.ru/epz/order/extendedsearch/results.html"
@@ -150,7 +151,7 @@ def scan():
                     break
             else:
                 truncated=True
-    print(f"TENDER FILTER v3: received_rows={received} unique_matches={len(matches)} truncated={truncated}",flush=True)
+    print(f"TENDER FILTER v4: received_rows={received} unique_matches={len(matches)} truncated={truncated}",flush=True)
     return sorted(matches.values(),key=lambda x:(geo(x)[0],x["deadline"])),truncated
 
 def rub(value):
@@ -515,7 +516,7 @@ class TenderMonitor:
             return
         async with self.lock:
             self.put("last_attempt",time.time())
-            self.put("refresh_version","3")
+            self.put("refresh_version","4")
             try:
                 items,truncated=await asyncio.to_thread(scan)
                 # Atomic refresh; on failure keep previous snapshot. No unsolicited messages.
@@ -524,7 +525,7 @@ class TenderMonitor:
                     self.db.executemany("INSERT INTO tender_items(id,payload) VALUES(?,?)",
                         [(item["id"],json.dumps(item,ensure_ascii=False)) for item in items])
                     self.db.executemany("INSERT OR REPLACE INTO tender_meta VALUES(?,?)",
-                        [("last_success",str(time.time())),("error",""),("truncated","1" if truncated else "0"),("filter_version","3")])
+                        [("last_success",str(time.time())),("error",""),("truncated","1" if truncated else "0"),("filter_version","4")])
                 print("TENDER CATALOG:",len(items),flush=True)
             except Exception as error:
                 label=type(error).__name__+(" "+str(error.code) if hasattr(error,"code") else "")
@@ -534,7 +535,7 @@ class TenderMonitor:
     async def loop(self):
         while True:
             try:
-                if self.meta("paused")!="1" and (self.meta("refresh_version")!="3" or time.time()-float(self.meta("last_attempt","0"))>=INTERVAL):
+                if self.meta("paused")!="1" and (self.meta("refresh_version")!="4" or time.time()-float(self.meta("last_attempt","0"))>=INTERVAL):
                     await self.run_scan()
             except Exception as error:
                 print("TENDER LOOP ERROR:",type(error).__name__,flush=True)
