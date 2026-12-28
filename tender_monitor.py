@@ -154,6 +154,112 @@ def scan():
     print(f"TENDER FILTER v4: received_rows={received} unique_matches={len(matches)} truncated={truncated}",flush=True)
     return sorted(matches.values(),key=lambda x:(geo(x)[0],x["deadline"])),truncated
 
+# Independent public EIS feed. Only structured, explicitly labelled fields
+# qualify for the active catalog. An inaccessible or unfamiliar feed is an
+# error/limited result, never proof that no purchases exist.
+EIS_RSS="https://zakupki.gov.ru/epz/order/extendedsearch/rss.html"
+EIS_QUERIES=("асфальтирование","благоустройство","ямочный ремонт","ремонт дорог",
+             "ремонт проездов","дорожное покрытие","тротуары","бордюр")
+def eis_feed_url(query):
+    return EIS_RSS+"?"+urllib.parse.urlencode({"searchString":query,"morphology":"on",
+        "pageNumber":1,"fz44":"on","fz223":"on","af":"on","priceFrom":MIN_PRICE,"priceTo":MAX_PRICE})
+
+class EISText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts=[]
+    def handle_starttag(self,tag,attrs):
+        if tag in {"br","p","div","tr","li","dt","dd","td"}:
+            self.parts.append("\n")
+    def handle_endtag(self,tag):
+        if tag in {"p","div","tr","li","dt","dd","td"}:
+            self.parts.append("\n")
+    def handle_data(self,data):
+        self.parts.append(data)
+    def text(self):
+        return "\n".join(" ".join(line.split()) for line in "".join(self.parts).splitlines() if line.strip())
+
+def eis_field(text,labels):
+    return next((m.group(1).strip() for label in labels
+                 if (m:=re.search(r"(?im)^\s*(?:"+label+r")\s*(?::\s*|\n\s*)([^\n]+)",text))),"")
+
+def eis_feed_parse(raw,now=None):
+    import xml.etree.ElementTree as ET
+    if len(raw)>5_000_000 or re.search(br"<!\s*(?:DOCTYPE|ENTITY)",raw,re.I):
+        raise ValueError("unsafe RSS")
+    root=ET.fromstring(raw)
+    if root.tag.split("}")[-1].lower()!="rss" or root.find("channel") is None:
+        raise ValueError("not RSS")
+    entries=root.findall("./channel/item")
+    items={}
+    incomplete=0
+    now=now or dt.datetime.now(MSK)
+    for entry in entries:
+        link=(entry.findtext("link") or "").strip()
+        query=urllib.parse.parse_qs(urllib.parse.urlsplit(link).query)
+        number=(query.get("regNumber") or [""])[0]
+        if not re.fullmatch(r"(?:\d{19}|\d{11})",number) or not validate_eis_card(link,number):
+            incomplete+=1
+            continue
+        parser=EISText()
+        parser.feed(entry.findtext("description") or "")
+        body=parser.text()
+        title=eis_field(body,(r"наименование\s+(?:объекта\s+)?закупки",r"объект\s+закупки",r"предмет\s+(?:договора|закупки)"))
+        if not title:
+            title=(entry.findtext("title") or "").strip()
+            title=re.sub(r"^(?:закупка\s+)?№?\s*\d{11,19}\s*[:–—-]?\s*","",title)
+        if not category(title):
+            continue
+        region=eis_field(body,(r"регион(?:\s+(?:заказчика|закупки))?",r"субъект\s+рф"))
+        region=region.strip(" .")
+        if region.casefold() in {"г москва","г. москва","город москва","москва"}:
+            region="Москва"
+        elif region.casefold() in {"московская обл","московская область"}:
+            region="Московская область"
+        money=eis_field(body,(r"начальная\s*\(максимальная\)\s*цена(?:\s+(?:контракта|договора))?",r"нмцк",r"начальная\s+цена(?:\s+(?:контракта|договора))?"))
+        value=re.fullmatch(r"([\d\s]+(?:[,.]\d{1,2})?)\s*(?:₽|руб\.?|российск\w*\s+рубл\w*|rub)?",money,re.I)
+        end=eis_field(body,(r"дата\s+и\s+время\s+окончания\s+(?:срока\s+)?подачи\s+заявок",r"окончание\s+подачи\s+заявок",r"дата\s+окончания\s+подачи\s+заявок"))
+        end_dt=None
+        m=re.fullmatch(r"(\d{2}\.\d{2}\.\d{4})\s+(\d{2}:\d{2})(?::\d{2})?(?:\s*(?:мск|москва))?",end,re.I)
+        if m:
+            try:
+                end_dt=dt.datetime.strptime(" ".join(m.groups()),"%d.%m.%Y %H:%M").replace(tzinfo=MSK)
+            except ValueError:
+                pass
+        status=eis_field(body,(r"этап\s+закупки",r"статус(?:\s+закупки)?",r"состояние\s+закупки"))
+        if not region or not value or not end_dt or not status:
+            incomplete+=1
+            continue
+        if not re.search(r"подача\s+заявок|прием\s+заявок|приём\s+заявок",status,re.I):
+            continue
+        item=normalize({"reg_number":number,"title":title,"region":region,"law":"44" if len(number)==19 else "223",
+            "price":re.sub(r"\s","",value.group(1)).replace(",","."),
+            "deadline_date":end_dt.isoformat(),"status_label":status,
+            "customer_name":eis_field(body,(r"заказчик",r"наименование\s+заказчика")),
+            "eis_url":link},now)
+        if item:
+            item["url"]=item["eis_url"]
+            item["source"]="ЕИС напрямую"
+            items[number]=item
+    return list(items.values()),len(entries),incomplete
+
+def scan_eis():
+    items={}
+    received=missing=0
+    for query in EIS_QUERIES:
+        request=urllib.request.Request(eis_feed_url(query),headers={"Accept":"application/rss+xml, application/xml, text/xml","User-Agent":"SAK-STROY-tender-monitor/1.0"})
+        with urllib.request.urlopen(request,timeout=15) as response:
+            if urllib.parse.urlsplit(response.geturl()).hostname!="zakupki.gov.ru":
+                raise ValueError("unexpected EIS redirect")
+            raw=response.read(5_000_001)
+        rows,count,incomplete=eis_feed_parse(raw)
+        received+=count
+        missing+=incomplete
+        for item in rows:
+            items[item["id"]]=item
+        time.sleep(2)
+    return list(items.values()),received,missing
+
 def rub(value):
     return f"{Decimal(str(value)):,.0f}".replace(","," ")+" ₽"
 
@@ -267,6 +373,7 @@ class TenderMonitor:
         self.lock=asyncio.Lock()
         self.task=None
         self.db.execute("CREATE TABLE IF NOT EXISTS tender_items (id TEXT PRIMARY KEY, payload TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS tender_eis_items (id TEXT PRIMARY KEY,payload TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS tender_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS tender_hidden (id TEXT PRIMARY KEY, payload TEXT NOT NULL, hidden_at REAL NOT NULL)")
         self.db.commit()
@@ -285,11 +392,13 @@ class TenderMonitor:
     def catalog(self):
         now=dt.datetime.now(MSK)
         items=[]
-        for (payload,) in self.db.execute("SELECT payload FROM tender_items WHERE id NOT IN (SELECT id FROM tender_hidden)"):
+        seen=set()
+        for (payload,) in self.db.execute("SELECT payload FROM tender_items WHERE id NOT IN (SELECT id FROM tender_hidden) UNION ALL SELECT payload FROM tender_eis_items WHERE id NOT IN (SELECT id FROM tender_hidden)"):
             try:
                 item=json.loads(payload)
                 end=deadline(item["deadline"])
-                if end and end>now and price(item["price"]) is not None and category(item["title"]):
+                if end and end>now and price(item["price"]) is not None and category(item["title"]) and item["id"] not in seen:
+                    seen.add(item["id"])
                     items.append(item)
             except (ValueError,TypeError,KeyError):
                 continue
@@ -357,6 +466,8 @@ class TenderMonitor:
                 "\nСортировка приблизительная, по названиям; адрес объекта проверяй в документации.")
         if self.meta("error"):
             header+="\n⚠️ Источник недоступен: "+self.meta("error")+"; показан сохранённый каталог."
+        eis=self.meta("eis_status","Проверка ещё не выполнена")
+        header+="\nЕИС напрямую: "+eis
         if self.meta("truncated")=="1":
             header+="\n⚠️ Выдача источника ограничена."
         if self.lock.locked():
@@ -364,7 +475,7 @@ class TenderMonitor:
         cards=[]
         for item in items[(page-1)*2:page*2]:
             cards.append("📍 "+geo(item,self.meta("area"))[1]+"\n"+format_item(item))
-        return header+"\n\n"+("\n\n".join(cards) or "Подходящих закупок в каталоге пока нет.")+"\n\nИсточник: GenTender (ЕИС и малые закупки). Частные торги вне источника не подключены.",page,total
+        return header+"\n\n"+("\n\n".join(cards) or "Подходящих закупок в каталоге пока нет.")+"\n\nИсточники: GenTender и прямой RSS ЕИС (при доступности). Частные торги вне источников не подключены.",page,total
 
     async def show_catalog(self,page=1,message_id=None):
         items=self.catalog()
@@ -516,7 +627,7 @@ class TenderMonitor:
             return
         async with self.lock:
             self.put("last_attempt",time.time())
-            self.put("refresh_version","4")
+            self.put("refresh_version","5")
             try:
                 items,truncated=await asyncio.to_thread(scan)
                 # Atomic refresh; on failure keep previous snapshot. No unsolicited messages.
@@ -532,10 +643,22 @@ class TenderMonitor:
                 self.put("error",label)
                 print("TENDER SCAN ERROR:",label,flush=True)
 
+            try:
+                rows,received,missing=await asyncio.to_thread(scan_eis)
+                with self.db:
+                    self.db.execute("DELETE FROM tender_eis_items")
+                    self.db.executemany("INSERT INTO tender_eis_items(id,payload) VALUES(?,?)",[(item["id"],json.dumps(item,ensure_ascii=False)) for item in rows])
+                self.put("eis_status",f"RSS получен: {received} записей, {len(rows)} подходят; неполных полей: {missing}. Выдача ограничена RSS.")
+                print(f"EIS DIRECT RSS: received={received} matches={len(rows)} incomplete={missing}",flush=True)
+            except Exception as error:
+                label=type(error).__name__+(" "+str(error.code) if hasattr(error,"code") else "")
+                self.put("eis_status","недоступен ("+label+"); сохранены прежние результаты")
+                print("EIS DIRECT ERROR:",label,flush=True)
+
     async def loop(self):
         while True:
             try:
-                if self.meta("paused")!="1" and (self.meta("refresh_version")!="4" or time.time()-float(self.meta("last_attempt","0"))>=INTERVAL):
+                if self.meta("paused")!="1" and (self.meta("refresh_version")!="5" or time.time()-float(self.meta("last_attempt","0"))>=INTERVAL):
                     await self.run_scan()
             except Exception as error:
                 print("TENDER LOOP ERROR:",type(error).__name__,flush=True)

@@ -5,6 +5,11 @@ from unittest.mock import patch, AsyncMock
 from tender_monitor import normalize, estimate, TenderMonitor, MSK, category, geo
 
 class TenderTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        mock=patch("tender_monitor.scan_eis",return_value=([],0,0))
+        mock.start()
+        self.addCleanup(mock.stop)
+
     def row(self,**changes):
         return dict({"reg_number":"0123456789","title":"Выполнение работ по асфальтированию двора","region":"Москва","law":"44","price":500000,"deadline_date":"2099-12-01T10:00:00+03:00","status_label":"Подача заявок"},**changes)
     def test_filters(self):
@@ -59,6 +64,45 @@ class TenderTests(unittest.IsolatedAsyncioTestCase):
             "Строительный контроль при ремонте автомобильных дорог",
         ):
             self.assertIsNone(normalize(self.row(title=title)),title)
+
+    def test_eis_feed_fields(self):
+        import xml.etree.ElementTree as ET
+        from tender_monitor import eis_feed_parse
+        root=ET.Element("rss")
+        channel=ET.SubElement(root,"channel")
+        def add(number,region="Москва",end="31.12.2099 10:00",price="1 500 000,00 руб.",status="Подача заявок"):
+            item=ET.SubElement(channel,"item")
+            ET.SubElement(item,"title").text="Ремонт автомобильных дорог"
+            ET.SubElement(item,"link").text="https://zakupki.gov.ru/epz/order/notice/ea20/view/common-info.html?regNumber="+number
+            ET.SubElement(item,"description").text=f"Регион: {region}<br>НМЦК: {price}<br>Окончание подачи заявок: {end}<br>Статус: {status}"
+        add("0123456789012345678")
+        add("0123456789012345679",region="Тверская область")
+        add("0123456789012345680",end="")
+        add("0123456789012345681",status="Прием заявок окончен")
+        add("0123456789012345682",price="30 000 000 руб.")
+        rows,count,missing=eis_feed_parse(ET.tostring(root,encoding="utf-8"))
+        self.assertEqual((count,missing),(5,1))
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["source"],"ЕИС напрямую")
+        with self.assertRaises(ValueError):
+            eis_feed_parse(b"<html/>")
+
+    async def test_independent_eis_source(self):
+        monitor=TenderMonitor(":memory:",lambda text:True)
+        item=normalize(self.row(reg_number="123"))
+        direct=dict(item,id="456",source="ЕИС напрямую")
+        try:
+            with patch("tender_monitor.scan",return_value=([item],False)),patch("tender_monitor.scan_eis",return_value=([item,direct],2,0)):
+                await monitor.run_scan()
+            self.assertEqual({x["id"] for x in monitor.catalog()},{"123","456"})
+            with patch("tender_monitor.scan",return_value=([item],False)),patch("tender_monitor.scan_eis",side_effect=TimeoutError):
+                await monitor.run_scan()
+            self.assertEqual(len(monitor.catalog()),2)
+            self.assertIn("недоступен",monitor.meta("eis_status"))
+            self.assertTrue(monitor.hide_item("456"))
+            self.assertEqual(len(monitor.catalog()),1)
+        finally:
+            monitor.db.close()
 
     def test_geo(self):
         near=normalize(self.row(title="Ямочный ремонт дорог в Люберцах"))
