@@ -69,7 +69,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 LEADS_CSV_PATH = os.getenv("LEADS_CSV_PATH", str(DATA_DIR / "leads.csv")).strip()
 monitor = MonitorState(DATA_DIR / "monitor.sqlite3")
 # Owner-approved expansion. Do not retry rejected/approval-gated candidates or bypass API limits.
-SOURCE_TARGET = 200
+SOURCE_TARGET = 300
 EXPAND_BATCH = 6
 EXPAND_INTERVAL = 3600
 MONITOR_ACCOUNT_ID = None
@@ -2502,7 +2502,7 @@ async def winter_command(text):
             response = ("Кандидат добавлен: " if added else "Уже доступен или в базе: ") + "https://t.me/" + name
         await asyncio.to_thread(send_to_bot, response)
     elif command == "/settings":
-        await asyncio.to_thread(send_to_bot, "FILTER v12 — WINTER PRO\nТочные заявки: 7–10, потенциальные: 5–6.\nМосква и МО; неизвестные адреса не отсекаются.\nПоиск публичных источников не чаще 1 раза в 30 минут. При ограничениях Telegram — пауза.\nЦель: 200 доступных источников. Одобрение и капча — вручную, /verify.\nНе более 6 кандидатов за час, остановка при ограничениях.\nДубли: 24 часа.")
+        await asyncio.to_thread(send_to_bot, "FILTER v12 — WINTER PRO\nТочные заявки: 7–10, потенциальные: 5–6.\nМосква и МО; неизвестные адреса не отсекаются.\nПоиск публичных источников не чаще 1 раза в 30 минут. При ограничениях Telegram — пауза.\nЦель: 300 доступных источников. Одобрение и капча — вручную, /verify.\nНе более 6 кандидатов за час, остановка при ограничениях.\nДубли: 24 часа.")
     elif command.lstrip("/") in {*CATEGORIES, "all", "urgent", "long", "potential"}:
         await asyncio.to_thread(send_to_bot, monitor.leads_text(command.lstrip("/")))
     else:
