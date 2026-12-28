@@ -254,7 +254,7 @@ def moscow_metro(text):
 
 # Capture payment mode and VAT separately from the numerical rate.
 _NONCASH=r"(?:безнал(?:ичн\w*)?(?:[ \t]+расчет\w*)?|б[ \t]*/?[ \t]*н|без[ \t]+нал(?:а|ичный[ \t]+расчет)?|по[ \t]+счету)"
-_CASH=r"(?:нал(?:ичными|ичн\w*|ом|а)?|наличный[ \t]+расчет)"
+_CASH=r"(?:наличный[ \t]+расчет|нал(?:ичными|ичн\w*|ом|а)?)"
 def payment_label(text):
     t=(text or "").casefold().replace("ё","е")
     forms=[]
