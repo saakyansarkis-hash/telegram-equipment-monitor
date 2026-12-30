@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 
+from lead_delivery import LeadOutbox, send_alert_part
 from ads_broadcast import Ads
 from account_ads import AccountAds
 from tender_monitor import TenderMonitor
@@ -1567,6 +1568,16 @@ def append_lead_to_csv(
         writer.writerow(row)
 
 
+def record_delivered_lead(fields):
+    append_lead_to_csv(**fields)
+    print(f"📊 ЗАЯВКА ЗАПИСАНА В ТАБЛИЦУ: {LEADS_CSV_PATH}", flush=True)
+
+
+lead_outbox = LeadOutbox(
+    monitor, lambda text: send_alert_part(bot_token, bot_chat_id, text), record_delivered_lead,
+)
+
+
 # ============================================================
 # АНТИДУБЛЬ
 # ============================================================
@@ -1607,7 +1618,7 @@ def is_duplicate_lead(text, phone):
     cleanup_seen_leads()
     key = make_lead_key(text, phone)
 
-    if key in seen_leads or key in inflight_leads or monitor.seen(key):
+    if key in seen_leads or key in inflight_leads or monitor.seen(key) or lead_outbox.contains(key):
         return True, key
 
     return False, key
@@ -3111,56 +3122,21 @@ async def handler(event):
             flush=True,
         )
 
-        sent = await asyncio.to_thread(send_to_bot, alert)
-
-        if sent:
-            remember_lead(lead_key)
-            monitor.remember(lead_key, category, tags, score, message_link, source_id, text_lower)
-            monitor.count(source_id, "potential" if score < 7 else "sent")
-
-            try:
-                append_lead_to_csv(
-                    category=category,
-                    priority=priority,
-                    score=score,
-                    lead_type=lead_type,
-                    geo_line=geo_line,
-                    chat_name=chat_name,
-                    chat_username=chat_username,
-                    phone=phone,
-                    tg_contact=tg_contact,
-                    equipment_found=equipment_found,
-                    work_found=work_found,
-                    contract_found=contract_found,
-                    material_found=material_found,
-                    text=text,
-                    message_link=message_link,
-                    howo=howo,
-                    howo_assessment=howo_assessment,
-                    lead_id=lead_id,
-                )
-
-                print(
-                    f"📊 ЗАЯВКА ЗАПИСАНА В ТАБЛИЦУ: {LEADS_CSV_PATH}",
-                    flush=True,
-                )
-
-            except Exception as table_error:
-                print(
-                    "⚠️ НЕ УДАЛОСЬ ЗАПИСАТЬ В ТАБЛИЦУ:",
-                    repr(table_error),
-                    flush=True,
-                )
-
-            print(
-                "✅ ЗАЯВКА УШЛА В TELEGRAM-БОТА",
-                flush=True,
-            )
-        else:
-            print(
-                "❌ TELEGRAM НЕ ПРИНЯЛ СООБЩЕНИЕ",
-                flush=True,
-            )
+        parts = split_message(alert)
+        if len(parts) > 1:
+            parts = [f"Часть {index}/{len(parts)}\n\n{part}" for index, part in enumerate(parts, 1)]
+        lead_outbox.enqueue(lead_key, parts, {
+            "category": category, "tags": tags, "score": score,
+            "link": message_link, "source": source_id, "text": text_lower,
+        }, dict(
+            category=category, priority=priority, score=score,
+            lead_type=lead_type, geo_line=geo_line, chat_name=chat_name,
+            chat_username=chat_username, phone=phone, tg_contact=tg_contact,
+            equipment_found=equipment_found, work_found=work_found,
+            contract_found=contract_found, material_found=material_found,
+            text=text, message_link=message_link, howo=howo,
+            howo_assessment=howo_assessment, lead_id=lead_id,
+        ))
 
     except Exception as error:
         print("❌ ОШИБКА ОБРАБОТКИ:", type(error).__name__, flush=True)
@@ -3501,7 +3477,12 @@ async def main():
 
     await asyncio.to_thread(send_bot_part, ALL_STREAM_MENU, True)
     asyncio.create_task(source_maintenance_loop())
-    await client.run_until_disconnected()
+    delivery_task = asyncio.create_task(lead_outbox.loop())
+    try:
+        await client.run_until_disconnected()
+    finally:
+        delivery_task.cancel()
+        await asyncio.gather(delivery_task, return_exceptions=True)
 
 
 # ============================================================

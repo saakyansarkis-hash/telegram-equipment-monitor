@@ -13,5 +13,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m py_compile main.py winter_monitor.py test_winter_monitor.py
-      - run: python -m unittest -v test_winter_monitor
+      - run: python -m py_compile main.py winter_monitor.py lead_delivery.py test_winter_monitor.py test_lead_delivery.py
+      - run: python -m unittest -v test_winter_monitor test_lead_delivery
